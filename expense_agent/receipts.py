@@ -45,7 +45,7 @@ from typing import Any
 
 from google import genai
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from .config import MODEL, format_amount
@@ -117,6 +117,7 @@ def shrink_receipt_image(
     try:
         img = Image.open(io.BytesIO(data))
         img.load()
+        img = ImageOps.exif_transpose(img)
     except Exception as exc:
         raise ValueError("Uploaded file is not a valid readable image.") from exc
 
@@ -198,7 +199,8 @@ class FirestoreReceiptStore:
         else:
             from google.cloud import firestore
 
-            self._client = firestore.Client()
+            project = (os.getenv("GOOGLE_CLOUD_PROJECT") or "").strip() or None
+            self._client = firestore.Client(project=project)
         self._col = self._client.collection(collection_name)
 
     def save(self, receipt_id: str, ext: str, data: bytes) -> str:

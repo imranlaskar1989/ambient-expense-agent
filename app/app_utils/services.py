@@ -53,10 +53,11 @@ def get_session_service():
         from google.adk.integrations.firestore.firestore_session_service import (
             FirestoreSessionService,
         )
+        from google.cloud import firestore
 
-        return FirestoreSessionService(
-            project=os.getenv("GOOGLE_CLOUD_PROJECT") or None,
-        )
+        project = (os.getenv("GOOGLE_CLOUD_PROJECT") or "").strip() or None
+        client = firestore.AsyncClient(project=project) if project else None
+        return FirestoreSessionService(client=client)
     return SqliteSessionService(db_path=_resolved_db_path())
 
 

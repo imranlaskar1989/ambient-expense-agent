@@ -224,6 +224,10 @@ def extract_unresolved_requests(session: Any) -> list[dict[str, Any]]:
                         "ai_reviewed": bool(payload.get("ai_reviewed", True)),
                         "ai_review_note": payload.get("ai_review_note"),
                         "review_reason": payload.get("review_reason"),
+                        "employee_review_reason": (
+                            payload.get("employee_review_reason")
+                            or payload.get("review_reason")
+                        ),
                         "ai_steps": list(payload.get("ai_steps") or []),
                         "receipt_info": payload.get("receipt_info"),
                         "security_event": bool(payload.get("security_event", False)),
@@ -366,8 +370,31 @@ def _db_record_to_pending_item(
     }
 
 
+def _employee_receipt_info(receipt_info: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Strips internal security rule names before returning receipt_info to an employee."""
+    if not isinstance(receipt_info, dict):
+        return receipt_info
+    return {k: v for k, v in receipt_info.items() if k != "matched_injection_rules"}
+
+
+def _employee_visible_reason(record: dict[str, Any]) -> str | None:
+    """Returns a privacy-safe reason for employees (no AI risk level, security rules, or other users' PII)."""
+    status = str(record.get("status") or "").strip().lower()
+    if status in ("approved", "rejected"):
+        decision_label = "Approved" if status == "approved" else "Rejected"
+        note = str(record.get("manager_notes") or "").strip()
+        if note:
+            return f"{decision_label} by manager. Note: {note}"
+        return f"{decision_label} by manager."
+    if status == "pending_approval":
+        if record.get("security_event"):
+            return "Sent to a manager for security review."
+        return record.get("employee_review_reason") or record.get("review_reason")
+    return record.get("reason")
+
+
 def _db_record_to_my_claim(record: dict[str, Any]) -> dict[str, Any]:
-    # Intentionally excludes ai_steps — AI steps are shown ONLY to managers.
+    # Intentionally excludes ai_steps, AI risk notes, security rule names, and other users' details.
     return {
         "session_id": record["session_id"],
         "status": record["status"],
@@ -382,10 +409,10 @@ def _db_record_to_my_claim(record: dict[str, Any]) -> dict[str, Any]:
             "date": record["date"],
         },
         "reviewer": record.get("reviewer"),
-        "reason": record.get("reason") or record.get("review_reason"),
+        "reason": _employee_visible_reason(record),
         "ai_reviewed": bool(record.get("ai_reviewed", True)),
         "ai_review_note": record.get("ai_review_note"),
-        "receipt_info": record.get("receipt_info"),
+        "receipt_info": _employee_receipt_info(record.get("receipt_info")),
         "security_event": bool(record.get("security_event", False)),
         "redacted_pii_categories": list(record.get("redacted_pii_categories") or []),
         "recorded_at": record.get("updated_at") or record.get("created_at"),
@@ -672,7 +699,7 @@ def create_app(
                 "expense": _db_record_to_my_claim(existing)["expense"],
                 "ai_reviewed": existing["ai_reviewed"],
                 "ai_review_note": existing.get("ai_review_note"),
-                "receipt_info": existing.get("receipt_info"),
+                "receipt_info": _employee_receipt_info(existing.get("receipt_info")),
                 "security_event": existing["security_event"],
                 "redacted_pii_categories": existing.get("redacted_pii_categories") or [],
                 "message": "Duplicate claim ID ignored — returning the existing claim.",
@@ -751,7 +778,7 @@ def create_app(
                     "expense": _db_record_to_my_claim(existing_locked)["expense"],
                     "ai_reviewed": existing_locked["ai_reviewed"],
                     "ai_review_note": existing_locked.get("ai_review_note"),
-                    "receipt_info": existing_locked.get("receipt_info"),
+                    "receipt_info": _employee_receipt_info(existing_locked.get("receipt_info")),
                     "security_event": existing_locked["security_event"],
                     "redacted_pii_categories": existing_locked.get("redacted_pii_categories") or [],
                     "message": "Duplicate claim ID ignored — returning the existing claim.",
@@ -807,6 +834,14 @@ def create_app(
                 pending_item = unresolved[0]
                 exp = pending_item["expense"]
                 saved_receipt = pending_item.get("receipt_info") or receipt_info_dict
+                employee_reason = (
+                    "Sent to a manager for security review."
+                    if pending_item["security_event"]
+                    else (
+                        pending_item.get("employee_review_reason")
+                        or pending_item.get("review_reason")
+                    )
+                )
                 record = {
                     "expense_id": exp["expense_id"],
                     "session_id": session.id,
@@ -822,9 +857,11 @@ def create_app(
                     "reviewer": None,
                     "reviewer_email": "",
                     "reason": pending_item.get("review_reason"),
+                    "manager_notes": "",
                     "ai_reviewed": pending_item["ai_reviewed"],
                     "ai_review_note": pending_item["ai_review_note"],
                     "review_reason": pending_item["review_reason"],
+                    "employee_review_reason": employee_reason,
                     "security_event": pending_item["security_event"],
                     "redacted_pii_categories": redacted_categories,
                     "risk_review": pending_item.get("risk_review"),
@@ -842,7 +879,15 @@ def create_app(
                     "created_at": pending_item.get("created_at") or datetime.now(UTC).isoformat(),
                 }
                 active_store.save_claim(record)
-                # Note: ai_steps is intentionally omitted from employee submission responses.
+                if pending_item["security_event"]:
+                    employee_message = "Claim sent to a manager for security review."
+                elif pending_item["ai_reviewed"] is False:
+                    employee_message = (
+                        "Claim sent to a manager for approval (not reviewed by AI)."
+                    )
+                else:
+                    employee_message = "Claim sent to a manager for approval."
+                # Note: ai_steps, AI notes, security rules, and other users' details are omitted.
                 return {
                     "duplicate": False,
                     "status": "pending_approval",
@@ -852,11 +897,11 @@ def create_app(
                     "expense": exp,
                     "ai_reviewed": pending_item["ai_reviewed"],
                     "ai_review_note": pending_item["ai_review_note"],
-                    "review_reason": pending_item["review_reason"],
-                    "receipt_info": record["receipt_info"],
+                    "review_reason": employee_reason,
+                    "receipt_info": _employee_receipt_info(record["receipt_info"]),
                     "security_event": pending_item["security_event"],
                     "redacted_pii_categories": redacted_categories,
-                    "message": summary_text,
+                    "message": employee_message,
                 }
 
             outcome_dict = (
@@ -912,9 +957,9 @@ def create_app(
                 "session_id": session.id,
                 "user_id": user.email,
                 "outcome": public_outcome,
-                "receipt_info": record["receipt_info"],
+                "receipt_info": _employee_receipt_info(record["receipt_info"]),
                 "redacted_pii_categories": redacted_categories,
-                "message": summary_text,
+                "message": record.get("reason") or "Claim auto-approved.",
             }
 
     @fastapi_app.get("/api/receipts/{expense_id}")
@@ -1127,7 +1172,8 @@ def create_app(
                     "status": outcome_dict.get("status", body.decision),
                     "reviewer": manager.name,
                     "reviewer_email": manager.email,
-                    "reason": outcome_dict.get("reason") or review_summary,
+                    "reason": outcome_dict.get("reason") or f"Manager {body.decision}.",
+                    "manager_notes": body.notes.strip(),
                     "ai_reviewed": outcome_dict.get(
                         "ai_reviewed", existing.get("ai_reviewed", True)
                     ),
