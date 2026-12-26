@@ -32,9 +32,11 @@ Security architecture:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -59,6 +61,7 @@ from expense_agent.auth import (
     authenticate_google_token,
     create_session_cookie_value,
     get_google_client_id,
+    validate_session_secret,
     verify_session_cookie_value,
 )
 from expense_agent.config import DEFAULT_CONFIG
@@ -321,12 +324,17 @@ def create_app(
     session_service: Any | None = None,
     artifact_service: Any | None = None,
     token_verifier: TokenVerifier | None = None,
+    validate_secret_now: bool = True,
 ) -> FastAPI:
     """Factory that builds the unified expense app with an in-process ADK Runner.
 
     All raw ADK routes (/run, /run_sse, /apps/*, /a2a/*, /api/reasoning_engine,
     /api/stream_reasoning_engine) are intentionally disabled for everyone.
+    Refuses to start if SESSION_SECRET is missing, too short, or still the sample text.
     """
+    if validate_secret_now:
+        validate_session_secret()
+
     resolved_adk_app = adk_app or default_adk_app
     resolved_session_service = (
         session_service if session_service is not None else InMemorySessionService()
@@ -342,6 +350,12 @@ def create_app(
         auto_create_session=False,
     )
 
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # Always refuse to boot the server if SESSION_SECRET is unsafe.
+        validate_session_secret()
+        yield
+
     fastapi_app = FastAPI(
         title="Expense Approval App",
         description="Unified invite-only Expense Submission & Manager Approval App powered by an in-process ADK 2.0 workflow.",
@@ -350,6 +364,7 @@ def create_app(
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
 
     fastapi_app.state.adk_app = resolved_adk_app
@@ -670,9 +685,10 @@ def create_app(
                     submitter_email = str(
                         (item.get("expense") or {}).get("submitter") or ""
                     ).strip().lower()
-                    item["is_own_claim"] = (
-                        bool(submitter_email) and submitter_email == manager.email.lower()
-                    )
+                    owner_emails = {
+                        e for e in (sess_user.strip().lower(), submitter_email) if e
+                    }
+                    item["is_own_claim"] = manager.email.lower() in owner_emails
                     pending_items.append(item)
             else:
                 state = _get_field(full_session, "state", default={}) or {}
@@ -772,9 +788,12 @@ def create_app(
         pending_item = matching[0]
         expense = pending_item.get("expense") or {}
         submitter_email = str(expense.get("submitter") or "").strip().lower()
+        session_owner_email = session_user_id.strip().lower()
 
-        # Self-approval check strictly by email only (never by display name).
-        if submitter_email and manager.email.lower() == submitter_email:
+        # Self-approval check strictly by email only — compares the reviewer
+        # against the email that owns the session (and the claim's submitter).
+        owner_emails = {e for e in (session_owner_email, submitter_email) if e}
+        if manager.email.lower() in owner_emails:
             raise HTTPException(
                 status_code=403,
                 detail="You cannot approve or reject your own expense claim.",
@@ -829,6 +848,7 @@ def create_app(
 app: FastAPI = create_app(
     session_service=services.get_session_service(),
     artifact_service=services.get_artifact_service(),
+    validate_secret_now=False,
 )
 
 

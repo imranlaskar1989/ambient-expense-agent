@@ -16,10 +16,17 @@
 
 from __future__ import annotations
 
+import os
+import stat
+import subprocess
+from pathlib import Path
+
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from app.fast_api_app import create_app
+from expense_agent.auth import SAMPLE_SESSION_SECRET
 
 
 def _make_token_verifier(tokens: dict[str, dict]):
@@ -168,3 +175,108 @@ def test_employee_cannot_access_manager_routes(auth_client: TestClient) -> None:
         ).status_code
         == 403
     )
+
+
+@pytest.mark.parametrize(
+    "bad_secret",
+    [
+        "",
+        "short-secret",
+        "31-chars-is-still-too-short-123",
+        SAMPLE_SESSION_SECRET,
+        "REPLACE-WITH-A-LONG-RANDOM-SECRET",
+    ],
+)
+def test_app_refuses_to_start_with_missing_short_or_sample_session_secret(
+    monkeypatch: pytest.MonkeyPatch, bad_secret: str
+) -> None:
+    """App refuses to start if SESSION_SECRET is missing, < 32 chars, or the .env.example sample."""
+    if bad_secret:
+        monkeypatch.setenv("SESSION_SECRET", bad_secret)
+    else:
+        monkeypatch.delenv("SESSION_SECRET", raising=False)
+
+    with pytest.raises(RuntimeError, match="SESSION_SECRET"):
+        create_app()
+
+
+def test_deploy_script_handles_multiple_emails_and_passes_gemini_api_key(
+    tmp_path: Path,
+) -> None:
+    """deploy.sh passes comma-separated MANAGER_EMAILS/EMPLOYEE_EMAILS and GEMINI_API_KEY via YAML env file."""
+    repo_root = Path(__file__).resolve().parents[2]
+    deploy_sh = repo_root / "submission_frontend" / "deploy.sh"
+
+    captured_yaml = tmp_path / "captured_env.yaml"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_gcloud = fake_bin / "gcloud"
+    fake_gcloud.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--env-vars-file" ]]; then
+    cp "$2" "{captured_yaml}"
+    exit 0
+  fi
+  shift
+done
+echo "Missing --env-vars-file" >&2
+exit 1
+""",
+        encoding="utf-8",
+    )
+    fake_gcloud.chmod(fake_gcloud.stat().st_mode | stat.S_IEXEC)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["GOOGLE_CLOUD_PROJECT"] = "demo-starter-proj"
+    env["GOOGLE_OAUTH_CLIENT_ID"] = "client-123.apps.googleusercontent.com"
+    env["MANAGER_EMAILS"] = "boss1@example.com,boss2@example.com"
+    env["EMPLOYEE_EMAILS"] = "emp1@example.com,emp2@example.com,emp3@example.com"
+    env["SESSION_SECRET"] = "a-real-random-deploy-secret-at-least-32-chars"
+    env["GEMINI_API_KEY"] = "test-gemini-key-xyz"
+
+    result = subprocess.run(
+        ["bash", str(deploy_sh)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = yaml.safe_load(captured_yaml.read_text(encoding="utf-8"))
+    assert parsed["MANAGER_EMAILS"] == "boss1@example.com,boss2@example.com"
+    assert parsed["EMPLOYEE_EMAILS"] == "emp1@example.com,emp2@example.com,emp3@example.com"
+    assert parsed["GEMINI_API_KEY"] == "test-gemini-key-xyz"
+    assert parsed["AUTO_APPROVE_THRESHOLD"] == "2000"
+
+    # Also verify deploy.sh rejects the sample SESSION_SECRET before calling gcloud.
+    bad_env = env.copy()
+    bad_env["SESSION_SECRET"] = SAMPLE_SESSION_SECRET
+    bad_res = subprocess.run(
+        ["bash", str(deploy_sh)],
+        env=bad_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_res.returncode != 0
+    assert "SESSION_SECRET" in bad_res.stderr
+
+
+def test_github_workflows_pr_checks_no_gcp_login_and_staging_manual_only() -> None:
+    """PR Checks runs tests without Google Cloud login; Deploy to Staging is manual-only."""
+    repo_root = Path(__file__).resolve().parents[2]
+    pr_checks_text = (repo_root / ".github" / "workflows" / "pr_checks.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "google-github-actions/auth" not in pr_checks_text
+    assert "pytest" in pr_checks_text
+
+    staging_yaml = yaml.safe_load(
+        (repo_root / ".github" / "workflows" / "staging.yaml").read_text(encoding="utf-8")
+    )
+    # PyYAML parses bare `on:` as boolean True key in YAML 1.1
+    triggers = staging_yaml.get("on", staging_yaml.get(True))
+    assert list(triggers.keys()) == ["workflow_dispatch"]

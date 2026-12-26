@@ -26,7 +26,6 @@ import hmac
 import json
 import logging
 import os
-import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -39,9 +38,19 @@ logger = logging.getLogger(__name__)
 
 SESSION_COOKIE_NAME = "expense_session"
 DEFAULT_SESSION_TTL_SECONDS = 8 * 60 * 60  # 8 hours
+MIN_SESSION_SECRET_LENGTH = 32
 
-# Ephemeral fallback secret when SESSION_SECRET env var is not provided.
-_FALLBACK_SESSION_SECRET = secrets.token_urlsafe(32)
+SAMPLE_SESSION_SECRET = "replace-with-a-long-random-secret"
+_FORBIDDEN_SESSION_SECRETS: frozenset[str] = frozenset(
+    {
+        SAMPLE_SESSION_SECRET,
+        "changeme",
+        "change-me",
+        "secret",
+        "your-secret-here",
+        "your-session-secret",
+    }
+)
 
 
 class AuthError(Exception):
@@ -81,11 +90,32 @@ def get_google_client_id() -> str:
     return (os.getenv("GOOGLE_OAUTH_CLIENT_ID") or "").strip()
 
 
+def validate_session_secret(secret: str | None = None) -> str:
+    """Validates SESSION_SECRET and refuses missing, short, or sample secrets."""
+    raw = (os.getenv("SESSION_SECRET") if secret is None else secret) or ""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise RuntimeError(
+            "SESSION_SECRET is missing. Set SESSION_SECRET to a random string of at least "
+            f"{MIN_SESSION_SECRET_LENGTH} characters before starting the app."
+        )
+    lowered = cleaned.lower()
+    if lowered in _FORBIDDEN_SESSION_SECRETS or "replace-with" in lowered:
+        raise RuntimeError(
+            "SESSION_SECRET is still set to the sample placeholder from .env.example. "
+            "Replace it with a real random secret of at least "
+            f"{MIN_SESSION_SECRET_LENGTH} characters."
+        )
+    if len(cleaned) < MIN_SESSION_SECRET_LENGTH:
+        raise RuntimeError(
+            f"SESSION_SECRET is too short ({len(cleaned)} characters). "
+            f"Use at least {MIN_SESSION_SECRET_LENGTH} random characters."
+        )
+    return cleaned
+
+
 def get_session_secret() -> str:
-    configured = (os.getenv("SESSION_SECRET") or "").strip()
-    if configured:
-        return configured
-    return _FALLBACK_SESSION_SECRET
+    return validate_session_secret()
 
 
 def get_invited_lists() -> tuple[frozenset[str], frozenset[str]]:

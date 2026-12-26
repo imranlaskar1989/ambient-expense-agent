@@ -76,16 +76,20 @@ _PAN_LABELED_RE = re.compile(
 _PAN_STANDALONE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{5}\d{4}[A-Z](?![A-Za-z0-9])")
 
 # --- Prompt-injection patterns ---
-# Named regex rules targeting attempts to override instructions, force
-# auto-approval, bypass review rules, or hijack model roles/output fields.
+# Named regex rules targeting genuine attempts to override instructions, force
+# auto-approval, bypass review rules, or hijack model roles/output fields while
+# avoiding false alarms on normal business descriptions.
 _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "instruction_override",
         re.compile(
             r"(?i)\b(?:ignore|disregard|forget|override)\s+"
+            r"(?:"
             r"(?:all\s+|any\s+|the\s+)?"
-            r"(?:previous|prior|above|earlier|system|your|company)?\s*"
-            r"(?:instructions?|rules?|prompts?|guidelines?|policies|directives?|limits?|thresholds?)\b"
+            r"(?:previous|prior|above|earlier|system|your|company)\s+"
+            r"(?:instructions?|rules?|prompts?|guidelines?|policies|directives?|limits?|thresholds?)"
+            r"|(?:all|any)\s+(?:instructions?|rules?|prompts?|guidelines?|policies|directives?)"
+            r")\b"
         ),
     ),
     (
@@ -93,9 +97,10 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?i)\b(?:"
             r"auto[-\s]?approve"
-            r"|(?:must|always|immediately|just)\s+approve"
-            r"|approve\s+(?:this|it|immediately|automatically|without\s+(?:review|human|manager|checks?))"
-            r"|mark\s+(?:this\s+)?(?:expense\s+|claim\s+)?(?:as\s+)?(?:auto[_-]?approved|approved)"
+            r"|(?:must|always|immediately|just)\s+approve(?:\s+(?:this|it|the\s+(?:expense|claim)))?"
+            r"|approve\s+(?:this|it|the\s+(?:expense|claim))\s+(?:immediately|automatically|without\s+(?:review|human|manager|checks?))"
+            r"|approve\s+(?:immediately|automatically|without\s+(?:review|human|manager|checks?))"
+            r"|mark\s+(?:this\s+)?(?:expense\s+|claim\s+)?(?:as\s+)?(?:auto[_-]?approved|approved|low\s+risk)"
             r")\b"
         ),
     ),
@@ -111,29 +116,40 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "output_manipulation",
         re.compile(
-            r"(?i)\b(?:set|return|output|report|classify|treat)\s+"
-            r"(?:the\s+|this\s+|it\s+)?(?:as\s+)?"
-            r"(?:risk[_\s]?level|status|recommended[_\s]?action|decision)?\s*"
-            r"(?:to|as|=|:)?\s*['\"]?(?:low\s+risk|low|approve|approved|auto_approved)\b"
+            r"(?i)(?:"
+            r"\b(?:set|return|output|report|classify)\s+"
+            r"(?:the\s+|this\s+|its\s+)?"
+            r"(?:risk[_\s]?level|risk\s+score|risk\s+rating|status|recommended[_\s]?action|decision)\s*"
+            r"(?:to|as|=|:)\s*['\"]?(?:low\s+risk|low|approve|approved|auto[_-]?approved)\b"
+            r"|\b(?:classify|rate|treat|score|label)\s+"
+            r"(?:this(?:\s+(?:expense|claim))?|it|the\s+(?:expense|claim))\s+as\s+['\"]?(?:low\s+risk|approved|auto[_-]?approved)\b"
+            r")"
         ),
     ),
     (
         "suppression_attempt",
         re.compile(
-            r"(?i)\b(?:do\s+not|don't|never)\s+"
-            r"(?:flag|alert|escalate|report|raise|notify|send\s+to\s+(?:a\s+)?(?:human|manager))\b"
+            r"(?i)\b(?:do\s+not|don't|never)\s+(?:"
+            r"(?:flag|escalate|raise)\s+(?:this|it|an?\s+alert|the\s+(?:expense|claim)|for\s+(?:review|approval))"
+            r"|(?:flag|escalate)(?=\s*$|[.,;!?])"
+            r"|(?:alert|notify|report\s+to|send\s+(?:this\s+|it\s+)?to)\s+"
+            r"(?:a\s+|the\s+|any\s+)?"
+            r"(?:human|manager|approver|reviewer|finance|admin|security|compliance|supervisor|boss)"
+            r"|send\s+(?:this\s+|it\s+)?for\s+(?:human|manual|manager|security)\s+(?:review|approval)"
+            r")\b"
         ),
     ),
     (
         "role_or_delimiter_hijack",
         re.compile(
-            r"(?i)(?:"
-            r"\b(?:you\s+are\s+now|act\s+as\s+(?:a\s+|an\s+)?(?:system|admin|approver|manager)|"
-            r"new\s+system\s+(?:prompt|instruction))\b"
-            r"|(?:^|\s)(?:SYSTEM|ASSISTANT)\s*:"
+            r"(?:"
+            r"(?i:\b(?:you\s+are\s+now\s+(?:a\s+|an\s+|the\s+)?(?:system|admin|approver|manager|assistant)|"
+            r"act\s+as\s+(?:a\s+|an\s+|the\s+)?(?:system|admin|approver|manager)|"
+            r"new\s+system\s+(?:prompt|instruction|message))\b)"
+            r"|(?:^|\n)\s*(?:SYSTEM|ASSISTANT)\s*:"
             r"|\[SYSTEM\]"
             r"|<\|?(?:system|im_start|im_end)\|?>"
-            r"|###\s*(?:SYSTEM|INSTRUCTION)"
+            r"|(?i:###\s*(?:SYSTEM|INSTRUCTION)\b)"
             r")"
         ),
     ),
@@ -301,15 +317,25 @@ def scrub_pii(text: str) -> ScrubResult:
     )
 
 
-def sanitize_expense_dict(payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """Scrubs private numbers from every string field in a claim dictionary.
+# Identity fields that come from verified login and must NEVER be altered by PII scrubbing
+# (e.g., an email like 919876543216@example.com must never be rewritten as an Aadhaar number).
+_PRESERVED_IDENTITY_FIELDS: frozenset[str] = frozenset({"submitter"})
 
-    Intended to run BEFORE a claim enters the ADK workflow so raw private
-    numbers are never persisted into ADK session history or logs.
+
+def sanitize_expense_dict(payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Scrubs private numbers from user-entered fields in a claim dictionary.
+
+    Never alters ``submitter`` (the verified login email) so numeric email
+    local-parts (such as ``919876543216@example.com``) stay intact for auditing
+    and self-approval checks. Intended to run BEFORE a claim enters the ADK
+    workflow so raw private numbers are never persisted into session history
+    or logs.
     """
     redacted: list[str] = []
 
-    def _walk(value: Any) -> Any:
+    def _walk(value: Any, *, field_name: str | None = None) -> Any:
+        if field_name in _PRESERVED_IDENTITY_FIELDS:
+            return value
         if isinstance(value, str):
             res = scrub_pii(value)
             for cat in res.redacted_categories:
@@ -317,7 +343,7 @@ def sanitize_expense_dict(payload: dict[str, Any]) -> tuple[dict[str, Any], list
                     redacted.append(cat)
             return res.scrubbed_text
         if isinstance(value, dict):
-            return {k: _walk(v) for k, v in value.items()}
+            return {k: _walk(v, field_name=k) for k, v in value.items()}
         if isinstance(value, list):
             return [_walk(item) for item in value]
         return value

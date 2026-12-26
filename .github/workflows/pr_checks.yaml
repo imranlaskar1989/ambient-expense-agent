@@ -20,8 +20,10 @@ on:
       - main
     paths:
       - 'app/**'
+      - 'expense_agent/**'
+      - 'submission_frontend/**'
       - 'tests/**'
-      - 'deployment/**'
+      - 'pyproject.toml'
       - 'uv.lock'
 
 jobs:
@@ -29,20 +31,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: 'read'
-      id-token: 'write'
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-        
-      - id: 'auth'
-        name: 'Authenticate to Google Cloud'
-        uses: 'google-github-actions/auth@v2'
-        with:
-          workload_identity_provider: 'projects/${{ vars.GCP_PROJECT_NUMBER }}/locations/global/workloadIdentityPools/${{ secrets.WIF_POOL_ID }}/providers/${{ secrets.WIF_PROVIDER_ID }}'
-          service_account: '${{ secrets.GCP_PR_CHECKS_SERVICE_ACCOUNT }}'
-          create_credentials_file: true
-          project_id: ${{ vars.CICD_PROJECT_ID }}
-
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v4
@@ -55,13 +46,5 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      - name: Run unit tests
-        run: uv run pytest tests/unit
-
-      - name: Run integration tests
-        # Integration tests run the agent in-process; pytest doesn't load .env.
-        env:
-          GOOGLE_GENAI_USE_ENTERPRISE: 'true'
-          GOOGLE_CLOUD_PROJECT: ${{ vars.CICD_PROJECT_ID }}
-          GOOGLE_CLOUD_LOCATION: global
-        run: uv run pytest tests/integration
+      - name: Run all tests (no Google Cloud login required)
+        run: uv run pytest tests/unit tests/integration submission_frontend/tests -v

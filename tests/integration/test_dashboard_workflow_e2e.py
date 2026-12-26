@@ -80,7 +80,7 @@ def unified_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "demo-client.apps.googleusercontent.com")
     monkeypatch.setenv(
         "MANAGER_EMAILS",
-        "rohan@example.com,priya.mgr@example.com",
+        "rohan@example.com,priya.mgr@example.com,919876543216@example.com",
     )
     monkeypatch.setenv(
         "EMPLOYEE_EMAILS",
@@ -90,6 +90,7 @@ def unified_env(monkeypatch: pytest.MonkeyPatch):
 
     # Note: priya.emp@example.com and priya.mgr@example.com intentionally share the
     # exact same display name ("Priya Sharma") to prove self-approval checks EMAIL ONLY.
+    # 919876543216@example.com has a 12-digit Verhoeff-valid prefix like an Aadhaar number.
     tokens: dict[str, dict[str, Any]] = {
         "tok-ananya": {
             "email": "ananya@example.com",
@@ -105,6 +106,11 @@ def unified_env(monkeypatch: pytest.MonkeyPatch):
             "email": "rohan@example.com",
             "email_verified": True,
             "name": "Different Display Name",
+        },
+        "tok-numeric-mgr": {
+            "email": "919876543216@example.com",
+            "email_verified": True,
+            "name": "Numeric Manager",
         },
         "tok-priya-emp": {
             "email": "priya.emp@example.com",
@@ -527,3 +533,61 @@ def test_cookie_login_flow_end_to_end(unified_env) -> None:
     # Sign out clears session cookie and locks APIs again
     assert client.post("/auth/logout").status_code == 200
     assert client.get("/auth/me").status_code == 401
+
+
+def test_numeric_aadhaar_like_manager_email_is_never_altered_and_cannot_self_approve(
+    unified_env,
+) -> None:
+    """A Verhoeff-valid numeric email like 919876543216@example.com stays intact and cannot approve its own claim."""
+    _, client = unified_env
+    num_mgr_headers = {"Authorization": "Bearer tok-numeric-mgr"}
+    other_mgr_headers = {"Authorization": "Bearer tok-rohan"}
+
+    with patch.object(Gemini, "generate_content_async", _fake_gemini_json()):
+        submitted = client.post(
+            "/api/expenses",
+            headers=num_mgr_headers,
+            json={
+                "expense_id": "EXP-NUM-EMAIL",
+                "amount": 4500.0,
+                "currency": "INR",
+                "category": "travel",
+                "description": "Return low-cost flight Agartala to Kolkata",
+                "date": "2026-12-20",
+            },
+        )
+
+    assert submitted.status_code == 200
+    data = submitted.json()
+    # Login email must NEVER be rewritten to [REDACTED_AADHAAR]@example.com
+    assert data["expense"]["submitter"] == "919876543216@example.com"
+    assert data["user_id"] == "919876543216@example.com"
+    assert data["security_event"] is False
+    assert data["redacted_pii_categories"] == []
+
+    # Queue marks it as own claim for 919876543216@example.com
+    pending_for_self = client.get("/api/pending", headers=num_mgr_headers).json()["pending"]
+    assert len(pending_for_self) == 1
+    assert pending_for_self[0]["is_own_claim"] is True
+
+    # Self-approval MUST be blocked (403) comparing reviewer against session owner email
+    blocked = client.post(
+        f"/api/action/{data['session_id']}",
+        headers=num_mgr_headers,
+        json={"interrupt_id": data["interrupt_id"], "decision": "approved"},
+    )
+    assert blocked.status_code == 403
+
+    # A different manager (Rohan) CAN approve it
+    approved = client.post(
+        f"/api/action/{data['session_id']}",
+        headers=other_mgr_headers,
+        json={
+            "interrupt_id": data["interrupt_id"],
+            "decision": "approved",
+            "notes": "Verified flight ticket.",
+        },
+    )
+    assert approved.status_code == 200
+    assert approved.json()["outcome"]["status"] == "approved"
+    assert approved.json()["outcome"]["expense"]["submitter"] == "919876543216@example.com"

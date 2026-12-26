@@ -13,6 +13,7 @@
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <style>
     :root {
+      color-scheme: dark;
       --bg-canvas: #060916;
       --bg-card: rgba(15, 23, 42, 0.64);
       --bg-card-hover: rgba(20, 31, 56, 0.78);
@@ -431,6 +432,24 @@
     .field select:focus,
     .field textarea:focus {
       border-color: rgba(99, 102, 241, 0.7);
+    }
+
+    .field input[type="date"] {
+      color-scheme: dark;
+      cursor: pointer;
+    }
+
+    .field input[type="date"]::-webkit-calendar-picker-indicator {
+      filter: invert(0.92) brightness(1.2);
+      opacity: 0.92;
+      cursor: pointer;
+      padding: 2px;
+      border-radius: 4px;
+    }
+
+    .field input[type="date"]::-webkit-calendar-picker-indicator:hover {
+      opacity: 1;
+      background: rgba(255, 255, 255, 0.12);
     }
 
     .field textarea {
@@ -999,7 +1018,7 @@
         <div class="policy-list">
           <div class="policy-item">
             <span class="policy-dot"></span>
-            <span><strong>Invite-only access:</strong> Only accounts listed in <code>MANAGER_EMAILS</code> or <code>EMPLOYEE_EMAILS</code> can sign in.</span>
+            <span><strong>Invite-only access:</strong> Only invited managers and employees can sign in.</span>
           </div>
           <div class="policy-item">
             <span class="policy-dot"></span>
@@ -1227,6 +1246,67 @@
       } catch {
         return `${code} ${num.toFixed(2)}`;
       }
+    }
+
+    function formatCategory(raw) {
+      const key = String(raw || "").trim().toLowerCase();
+      const labels = {
+        meals: "Meals & Client Dining",
+        travel: "Travel & Commute",
+        office_supplies: "Office Supplies",
+        software: "Software & Subscriptions",
+        lodging: "Hotel & Lodging",
+        equipment: "Work Equipment",
+        other: "Other",
+      };
+      return labels[key] || String(raw || "");
+    }
+
+    function formatRecommendation(action) {
+      const key = String(action || "").trim().toLowerCase();
+      const labels = {
+        approve: "Approve",
+        reject: "Reject",
+        request_more_info: "Ask for more info",
+      };
+      return labels[key] || "Manual review";
+    }
+
+    function formatRiskLevel(level) {
+      const key = String(level || "").trim().toLowerCase();
+      const labels = { low: "Low", medium: "Medium", high: "High" };
+      return labels[key] || "Unscored";
+    }
+
+    function formatPiiCategory(cat) {
+      const key = String(cat || "").trim().toUpperCase();
+      const labels = {
+        AADHAAR: "Aadhaar",
+        PAN: "PAN",
+        CREDIT_CARD: "Card number",
+        SSN: "SSN",
+      };
+      return labels[key] || cat;
+    }
+
+    function formatSecurityRule(rule) {
+      const key = String(rule || "").trim().toLowerCase();
+      const labels = {
+        instruction_override: "Attempt to override rules",
+        forced_approval: "Attempt to force approval",
+        policy_bypass: "Attempt to skip review",
+        output_manipulation: "Attempt to fake AI decision",
+        suppression_attempt: "Attempt to hide alert",
+        role_or_delimiter_hijack: "Attempt to spoof system role",
+      };
+      return labels[key] || rule;
+    }
+
+    function formatReviewer(reviewer) {
+      if (String(reviewer || "") === "system:auto_approve") {
+        return "Automatic (under limit)";
+      }
+      return String(reviewer || "");
     }
 
     function setBanner(id, message) {
@@ -1491,7 +1571,7 @@
                 </div>
               </div>
               <div class="claim-meta">
-                ${escapeHtml(exp.expense_id || "")} &middot; ${escapeHtml(exp.category || "")} &middot; ${escapeHtml(exp.date || "")}
+                ${escapeHtml(exp.expense_id || "")} &middot; ${escapeHtml(formatCategory(exp.category || ""))} &middot; ${escapeHtml(exp.date || "")}
               </div>
               <div class="claim-desc">${escapeHtml(exp.description || "")}</div>
               ${c.reason ? `<div class="claim-meta">${escapeHtml(c.reason)}</div>` : ""}
@@ -1574,24 +1654,25 @@
         if (notReviewedByAi) badges.push(`<span class="pill pill-amber">Not reviewed by AI</span>`);
         if (!isSecurity && !notReviewedByAi && rr) {
           const riskCls = rr.risk_level === "high" ? "pill-red" : rr.risk_level === "medium" ? "pill-amber" : "pill-green";
-          badges.push(`<span class="pill ${riskCls}">AI Risk: ${escapeHtml(rr.risk_level)}</span>`);
+          badges.push(`<span class="pill ${riskCls}">AI Risk: ${escapeHtml(formatRiskLevel(rr.risk_level))}</span>`);
         }
         if (pii.length) {
-          badges.push(`<span class="pill pill-indigo">Hidden: ${escapeHtml(pii.join(", "))}</span>`);
+          badges.push(`<span class="pill pill-indigo">Hidden: ${escapeHtml(pii.map(formatPiiCategory).join(", "))}</span>`);
         }
 
         let reviewBoxHtml = "";
         if (isSecurity) {
           const fields = (item.security_report && item.security_report.matched_injection_fields) || [];
           const rules = (item.security_report && item.security_report.matched_injection_rules) || [];
+          const plainRules = rules.map(formatSecurityRule).join(", ") || "Suspicious instructions";
           reviewBoxHtml = `
             <div class="risk-box security">
               <div class="risk-box-title">
                 <span>Security Alert · Not reviewed by AI</span>
               </div>
               <div class="risk-summary">
-                Suspicious attack instructions were detected in: <strong>${escapeHtml(fields.join(", ") || "claim text")}</strong>.
-                Gemini was bypassed. Rules matched: ${escapeHtml(rules.join(", ") || "security_rule")}.
+                Suspicious instructions were found in: <strong>${escapeHtml(fields.join(", ") || "claim text")}</strong>.
+                AI review was skipped. Reason: ${escapeHtml(plainRules)}.
               </div>
             </div>`;
         } else if (notReviewedByAi) {
@@ -1610,7 +1691,7 @@
             <div class="risk-box">
               <div class="risk-box-title">
                 <span>Gemini AI Risk Summary</span>
-                <span>Suggested: ${escapeHtml(rr.recommended_action || "review")}</span>
+                <span>Suggested: ${escapeHtml(formatRecommendation(rr.recommended_action))}</span>
               </div>
               <div class="risk-summary">${escapeHtml(rr.summary || "")}</div>
               ${factors.length ? `<ul class="risk-factors">${factors.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>` : ""}
@@ -1642,7 +1723,7 @@
 
             <div class="card-meta-grid">
               <div>Submitter<strong>${escapeHtml(exp.submitter || "unknown")}</strong></div>
-              <div>Category &amp; Date<strong>${escapeHtml(exp.category || "")} · ${escapeHtml(exp.date || "")}</strong></div>
+              <div>Category &amp; Date<strong>${escapeHtml(formatCategory(exp.category || ""))} · ${escapeHtml(exp.date || "")}</strong></div>
             </div>
 
             <div class="description-box">${escapeHtml(exp.description || "")}</div>
@@ -1675,7 +1756,7 @@
               </div>
             </div>
             <div class="claim-meta">
-              ${escapeHtml(exp.expense_id || "")} &middot; Submitter: ${escapeHtml(exp.submitter || "")} &middot; Reviewer: ${escapeHtml(item.reviewer || "")}
+              ${escapeHtml(exp.expense_id || "")} &middot; Submitter: ${escapeHtml(exp.submitter || "")} &middot; Reviewer: ${escapeHtml(formatReviewer(item.reviewer || ""))}
             </div>
             <div class="claim-desc">${escapeHtml(item.reason || "")}</div>
           </div>

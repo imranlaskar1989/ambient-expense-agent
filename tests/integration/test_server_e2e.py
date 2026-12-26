@@ -187,3 +187,29 @@ def test_live_server_disables_adk_routes_and_runs_in_process_workflow(
     assert sub.status_code == 200
     assert sub.json()["status"] == "auto_approved"
     assert sub.json()["outcome"]["expense"]["submitter"] == "ananya@example.com"
+
+
+def test_live_server_refuses_to_start_with_sample_session_secret() -> None:
+    """Real uvicorn server refuses to boot if SESSION_SECRET is still the .env.example sample."""
+    env = os.environ.copy()
+    env["SESSION_SECRET"] = "replace-with-a-long-random-secret"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.fast_api_app:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18089",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+    )
+    assert proc.returncode != 0
+    combined = proc.stdout + proc.stderr
+    assert "SESSION_SECRET" in combined

@@ -68,6 +68,10 @@ def test_root_serves_unified_login_and_console_html(
     assert "Expense Approval App" in resp.text
     assert "Submit Expense" in resp.text
     assert "Not reviewed by AI" in resp.text
+    # Plain-English labels and visible date-picker calendar icon CSS
+    assert "Ask for more info" in resp.text
+    assert "MANAGER_EMAILS" not in resp.text
+    assert "-webkit-calendar-picker-indicator" in resp.text
 
 
 def test_real_workflow_pause_and_resume_via_submission_frontend_entrypoint(
