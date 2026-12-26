@@ -212,6 +212,22 @@ app.title = "ambient-expense-agent"
 app.description = "Ambient Pub/Sub event-driven service for the expense-approval workflow"
 
 
+@app.get("/")
+async def service_info() -> dict[str, Any]:
+    """Root health and discovery endpoint for Cloud Run / container hosts."""
+    return {
+        "service": app.title,
+        "status": "ok",
+        "endpoints": {
+            "health": "/health",
+            "docs": "/docs",
+            "pubsub_trigger": "/apps/app/trigger/pubsub",
+            "adk_sse": "/run_sse",
+            "a2a_card": "/a2a/app/.well-known/agent-card.json",
+        },
+    }
+
+
 # Main execution
 if __name__ == "__main__":
     import uvicorn

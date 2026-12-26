@@ -1,0 +1,11 @@
+# Lean runtime-only dependencies for Cloud Run Starter Tier (--no-build)
+# Excludes heavy eval/dev packages (google-cloud-aiplatform[evaluation], pyarrow, scipy, etc.)
+# so vendored dependencies stay well under Cloud Run's 250 MiB archive limit.
+google-adk>=2.14.1,<3.0.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+a2a-sdk[http-server]>=1.0,<2
+aiohttp>=3.13.4
+python-dotenv>=1.0.0
+google-cloud-agentplatform[agent-engines]>=2.2.0,<3.0.0
+protobuf>=6.31.1,<7.0.0

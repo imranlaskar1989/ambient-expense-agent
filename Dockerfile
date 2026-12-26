@@ -25,6 +25,7 @@ COPY ./pyproject.toml ./README.md ./uv.lock* ./
 
 COPY ./app ./app
 COPY ./expense_agent ./expense_agent
+COPY ./main.py ./main.py
 
 RUN uv sync --frozen
 
@@ -32,9 +33,10 @@ ENV PATH="/code/.venv/bin:$PATH"
 
 ARG AGENT_VERSION=0.0.0
 ENV AGENT_VERSION=${AGENT_VERSION}
+ENV PORT=8080
 
 USER appuser
 
 EXPOSE 8080
 
-CMD ["uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["sh", "-c", "uvicorn app.fast_api_app:app --host 0.0.0.0 --port ${PORT:-8080}"]
