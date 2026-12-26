@@ -520,7 +520,7 @@ def test_cookie_login_flow_end_to_end(unified_env) -> None:
         "/api/expenses",
         json={
             "expense_id": "EXP-COOKIE-AUTO",
-            "amount": 950.0,
+            "amount": 450.0,
             "currency": "INR",
             "category": "office_supplies",
             "description": "Notebooks and whiteboard markers",

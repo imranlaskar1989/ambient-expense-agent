@@ -250,6 +250,8 @@ exit 1
     assert parsed["EMPLOYEE_EMAILS"] == "emp1@example.com,emp2@example.com,emp3@example.com"
     assert parsed["GEMINI_API_KEY"] == "test-gemini-key-xyz"
     assert parsed["AUTO_APPROVE_THRESHOLD"] == "2000"
+    assert parsed["EXPENSE_STORE_BACKEND"] == "firestore"
+    assert parsed["GOOGLE_CLOUD_PROJECT"] == "demo-starter-proj"
 
     # Also verify deploy.sh rejects the sample SESSION_SECRET before calling gcloud.
     bad_env = env.copy()

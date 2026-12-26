@@ -20,7 +20,7 @@ import re
 import uuid
 from datetime import date as date_type
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, field_validator
@@ -73,6 +73,10 @@ class ExpenseReport(BaseModel):
     )
     category: str = Field(
         min_length=1, description="Expense category (e.g. travel, meals, supplies)."
+    )
+    shop: str = Field(
+        default="",
+        description="Shop, restaurant, hotel, airline, or vendor name.",
     )
     description: str = Field(
         min_length=1, description="Business justification / description."
@@ -146,6 +150,8 @@ class ApprovalAlert(BaseModel):
     ai_reviewed: bool = True
     ai_review_note: str | None = None
     review_reason: str | None = None
+    ai_steps: list[str] = Field(default_factory=list)
+    receipt_info: dict[str, Any] | None = None
     security_event: bool = False
     security_report: SecurityReport = Field(default_factory=SecurityReport)
     created_at: str
@@ -182,6 +188,8 @@ class ApprovalOutcome(BaseModel):
     risk_review: RiskReview | None = None
     ai_reviewed: bool = True
     ai_review_note: str | None = None
+    ai_steps: list[str] = Field(default_factory=list)
+    receipt_info: dict[str, Any] | None = None
     security_event: bool = False
     redacted_pii_categories: list[str] = Field(default_factory=list)
     security_report: SecurityReport | None = None

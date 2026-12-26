@@ -39,11 +39,11 @@ def test_agent_stream_with_made_up_inr_claim() -> None:
     claim = {
         "data": {
             "expense_id": "EXP-STREAM-1",
-            "amount": 1200.0,
+            "amount": 450.0,
             "currency": "INR",
             "submitter": "ananya@example.com",
             "category": "meals",
-            "description": "Team lunch in Bengaluru",
+            "description": "Team snacks in Bengaluru",
             "date": "2026-12-20",
         }
     }
@@ -67,4 +67,4 @@ def test_agent_stream_with_made_up_inr_claim() -> None:
         for part in event.content.parts
         if part.text
     ]
-    assert any("AUTO-APPROVED" in t and "₹1,200.00" in t for t in texts)
+    assert any("AUTO-APPROVED" in t and "₹450.00" in t for t in texts)

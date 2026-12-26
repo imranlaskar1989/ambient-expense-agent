@@ -218,5 +218,8 @@ tools/a2a-inspector/
 *-key.json
 credentials*.json
 
+# Local Starter-Tier SQLite database and uploaded receipt photos
+data/
+
 # Files `scaffold enhance` moved aside from a repo it adopted.
 /.agents-cli-original/

@@ -440,8 +440,7 @@
     }
 
     .field input[type="date"]::-webkit-calendar-picker-indicator {
-      filter: invert(0.92) brightness(1.2);
-      opacity: 0.92;
+      opacity: 0.9;
       cursor: pointer;
       padding: 2px;
       border-radius: 4px;
@@ -450,6 +449,60 @@
     .field input[type="date"]::-webkit-calendar-picker-indicator:hover {
       opacity: 1;
       background: rgba(255, 255, 255, 0.12);
+    }
+
+    .steps-box {
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid rgba(99, 102, 241, 0.22);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .steps-box-title {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #a5b4fc;
+    }
+
+    .steps-list {
+      margin-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 0.8rem;
+      color: #cbd5e1;
+      line-height: 1.45;
+    }
+
+    .receipt-box {
+      padding: 11px 13px;
+      border-radius: var(--radius-sm);
+      background: rgba(34, 211, 238, 0.08);
+      border: 1px solid rgba(34, 211, 238, 0.25);
+      font-size: 0.81rem;
+      color: #cffafe;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .receipt-box.mismatch {
+      background: rgba(245, 158, 11, 0.12);
+      border-color: rgba(245, 158, 11, 0.38);
+      color: #fde68a;
+    }
+
+    .receipt-link {
+      color: var(--accent-cyan);
+      text-decoration: underline;
+      font-weight: 600;
+      font-size: 0.79rem;
+      width: fit-content;
     }
 
     .field textarea {
@@ -1145,11 +1198,23 @@
             </div>
 
             <div class="field">
+              <label for="expShop">Shop / Vendor Name</label>
+              <input id="expShop" name="shop" type="text" placeholder="Example: IndiGo Airlines or Cafe Coffee Day" />
+              <span class="field-hint">Used to double-check against your receipt photo if you upload one.</span>
+            </div>
+
+            <div class="field">
               <label for="expDescription">Description / Business Purpose</label>
               <textarea id="expDescription" name="description" placeholder="Example: Cab ride to client meeting in Bengaluru" required></textarea>
               <span class="field-hint">
                 Do not include Aadhaar, PAN, card numbers, or SSNs—any private numbers found are stripped before saving.
               </span>
+            </div>
+
+            <div class="field">
+              <label for="expReceipt">Receipt Photo (Optional)</label>
+              <input id="expReceipt" name="receipt" type="file" accept="image/jpeg,image/png,image/webp" />
+              <span class="field-hint">JPG, PNG, or WebP up to 5 MB. Amount, date, and shop are compared against your claim.</span>
             </div>
 
             <button id="submitExpenseBtn" class="btn-primary" type="submit">
@@ -1472,19 +1537,23 @@
       btn.disabled = true;
       btn.textContent = "Submitting...";
 
-      const payload = {
-        amount: parseFloat(document.getElementById("expAmount").value),
-        currency: document.getElementById("expCurrency").value,
-        category: document.getElementById("expCategory").value,
-        date: document.getElementById("expDate").value,
-        description: document.getElementById("expDescription").value.trim(),
-      };
+      const formData = new FormData();
+      formData.append("amount", document.getElementById("expAmount").value);
+      formData.append("currency", document.getElementById("expCurrency").value);
+      formData.append("category", document.getElementById("expCategory").value);
+      formData.append("shop", document.getElementById("expShop").value.trim());
+      formData.append("date", document.getElementById("expDate").value);
+      formData.append("description", document.getElementById("expDescription").value.trim());
+
+      const receiptInput = document.getElementById("expReceipt");
+      if (receiptInput && receiptInput.files && receiptInput.files[0]) {
+        formData.append("receipt", receiptInput.files[0]);
+      }
 
       try {
         const res = await fetch("/api/expenses", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
+          body: formData,
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -1514,7 +1583,9 @@
         }
 
         document.getElementById("expAmount").value = "";
+        document.getElementById("expShop").value = "";
         document.getElementById("expDescription").value = "";
+        if (receiptInput) receiptInput.value = "";
         await fetchMyClaims();
       } catch (err) {
         setBanner("globalError", err.message || "Submission failed.");
@@ -1711,6 +1782,31 @@
               </button>
             </div>`;
 
+        const receipt = item.receipt_info;
+        let receiptBoxHtml = "";
+        if (receipt) {
+          const hasMismatch = (receipt.mismatches && receipt.mismatches.length > 0) || receipt.ai_checked === false;
+          receiptBoxHtml = `
+            <div class="receipt-box ${hasMismatch ? "mismatch" : ""}">
+              <div><strong>${hasMismatch ? "Receipt Check — Needs Attention" : "Receipt Check — Matched"}</strong></div>
+              <div>${escapeHtml(receipt.summary || "Receipt attached.")}</div>
+              <a class="receipt-link" href="/api/receipts/${encodeURIComponent(exp.expense_id || "")}" target="_blank" rel="noopener">
+                View Uploaded Receipt Photo
+              </a>
+            </div>`;
+        }
+
+        const aiSteps = Array.isArray(item.ai_steps) ? item.ai_steps : [];
+        const stepsBoxHtml = aiSteps.length
+          ? `
+            <div class="steps-box">
+              <div class="steps-box-title">Steps AI Took</div>
+              <ol class="steps-list">
+                ${aiSteps.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}
+              </ol>
+            </div>`
+          : "";
+
         return `
           <article id="card-${idx}" class="expense-card">
             <div class="card-top">
@@ -1724,10 +1820,13 @@
             <div class="card-meta-grid">
               <div>Submitter<strong>${escapeHtml(exp.submitter || "unknown")}</strong></div>
               <div>Category &amp; Date<strong>${escapeHtml(formatCategory(exp.category || ""))} · ${escapeHtml(exp.date || "")}</strong></div>
+              ${exp.shop ? `<div>Shop / Vendor<strong>${escapeHtml(exp.shop)}</strong></div>` : ""}
             </div>
 
             <div class="description-box">${escapeHtml(exp.description || "")}</div>
+            ${receiptBoxHtml}
             ${reviewBoxHtml}
+            ${stepsBoxHtml}
             ${actionAreaHtml}
           </article>
         `;

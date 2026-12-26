@@ -12,41 +12,67 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Process-wide ADK session and artifact services for the unified in-process runner.
+"""Process-wide persistent services for the unified in-process Expense Approval App.
 
-Uses ADK's in-process session service (InMemorySessionService by default, or an
-optional ``SESSION_SERVICE_URI`` such as SQLite) so the app runs cleanly on
-Google Cloud's no-cost Cloud Run Starter Tier without requiring paid Vertex AI
-Agent Runtime.
+Defaults to local SQLite (``data/expenses.db``) and local receipt storage
+(``data/receipts/``) so restarts lose nothing and local use costs ₹0.
+When ``EXPENSE_STORE_BACKEND=firestore`` (Google Cloud's free Starter Tier),
+saves claims, shrunken receipt photos (< 1 MB), AND waiting ADK approvals
+(via ADK's built-in ``FirestoreSessionService``) in Firestore with zero Cloud
+Storage dependency.
 """
 
 from __future__ import annotations
 
 import functools
 import os
+from pathlib import Path
 
-from google.adk.artifacts import GcsArtifactService, InMemoryArtifactService
-from google.adk.cli.utils.service_factory import create_session_service_from_options
-from google.adk.sessions.in_memory_session_service import InMemorySessionService
+from google.adk.artifacts import InMemoryArtifactService
 
-_AGENT_DIR = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from expense_agent.receipts import create_receipt_store
+from expense_agent.storage import (
+    DEFAULT_DB_PATH,
+    SqliteSessionService,
+    create_expense_store,
 )
+
+
+def _use_firestore() -> bool:
+    return (os.getenv("EXPENSE_STORE_BACKEND") or "sqlite").strip().lower() == "firestore"
+
+
+def _resolved_db_path() -> Path:
+    return Path(os.getenv("EXPENSE_DB_PATH", str(DEFAULT_DB_PATH)))
 
 
 @functools.cache
 def get_session_service():
-    """Process-wide in-process session service (no Agent Runtime required)."""
-    if uri := os.environ.get("SESSION_SERVICE_URI"):
-        return create_session_service_from_options(
-            base_dir=_AGENT_DIR, session_service_uri=uri
+    """Process-wide persistent ADK session service (SQLite locally, ADK FirestoreSessionService online)."""
+    if _use_firestore():
+        from google.adk.integrations.firestore.firestore_session_service import (
+            FirestoreSessionService,
         )
-    return InMemorySessionService()
+
+        return FirestoreSessionService(
+            project=os.getenv("GOOGLE_CLOUD_PROJECT") or None,
+        )
+    return SqliteSessionService(db_path=_resolved_db_path())
+
+
+@functools.cache
+def get_expense_store():
+    """Process-wide persistent expense ledger (SQLite locally, Firestore online)."""
+    return create_expense_store(db_path=None if _use_firestore() else _resolved_db_path())
+
+
+@functools.cache
+def get_receipt_store():
+    """Process-wide receipt photo store (local data/receipts/ or Firestore receipts collection)."""
+    return create_receipt_store()
 
 
 @functools.cache
 def get_artifact_service():
-    """Process-wide artifact service: GCS when a bucket is set, else in-memory."""
-    if bucket := os.environ.get("LOGS_BUCKET_NAME"):
-        return GcsArtifactService(bucket_name=bucket)
+    """Process-wide in-memory artifact service (receipts live in local disk or Firestore)."""
     return InMemoryArtifactService()
