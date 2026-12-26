@@ -40,6 +40,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
+from app.app_utils.reasoning_engine_adapter import attach_reasoning_engine_routes
 
 load_dotenv()
 
@@ -206,6 +207,7 @@ app: FastAPI = get_fast_api_app(
     lifespan=lifespan,
 )
 app.add_middleware(PubSubSubscriptionNormalizerMiddleware)
+attach_reasoning_engine_routes(app)
 app.title = "ambient-expense-agent"
 app.description = "Ambient Pub/Sub event-driven service for the expense-approval workflow"
 
