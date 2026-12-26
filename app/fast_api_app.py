@@ -14,45 +14,48 @@
 
 """Unified Expense Approval App (Login + Employee Form + Manager Dashboard + In-Process ADK Runner).
 
-Security architecture:
-  - Runs the form, dashboard, and ADK 2.0 workflow together as ONE app using an
-    in-process Runner (zero dependency on paid Vertex AI Agent Runtime).
-  - Turns off raw ADK/A2A/reasoning_engine routes (/run, /run_sse, /apps/*,
-    /a2a/*, /api/reasoning_engine, /api/stream_reasoning_engine) for EVERYONE,
-    including managers, so claims can only be submitted via POST /api/expenses
-    and approved/rejected via POST /api/action/{session_id}.
-  - Blocks every non-public route for unsigned-in callers (401 Unauthorized).
-  - Enforces invite-only Google Sign-In via MANAGER_EMAILS and EMPLOYEE_EMAILS.
-  - Takes submitter email and reviewer identity strictly from Google login.
-  - Prevents self-approval strictly by email match (403 Forbidden).
-  - Scrubs private numbers (Aadhaar, PAN, SSN, credit cards) BEFORE the claim
-    enters the ADK workflow so raw private numbers are never saved in session
-    history or logs.
+Phase 2 capabilities:
+  - Persistent SQLite database (default ``data/expenses.db``) + optional Google Cloud
+    Firestore Starter-Tier backend so claims, decisions, AI steps, and waiting
+    approvals survive restarts.
+  - Two AI reviewer tools (``lookup_expense_policy`` and
+    ``get_submitter_recent_expenses``) chosen autonomously by Gemini, with every
+    step recorded and displayed on the manager page.
+  - Receipt photo upload (``multipart/form-data``) stored locally in
+    ``data/receipts/`` (or Cloud Storage Always Free bucket) and cross-checked
+    against amount, date, and shop — treating all receipt text strictly as
+    untrusted data.
+  - Duplicate claim ID idempotency (same ``expense_id`` handled only once).
+  - 7-day rolling ₹2,000 small-claim limit (prevents splitting bills).
+  - Invite-only Google Sign-In, strict email-based session-owner self-approval
+    blocking, and all raw ADK/A2A/reasoning_engine routes turned off for everyone.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
+import tempfile
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
-from google.adk.apps import App
+from google.adk.apps import App, ResumabilityConfig
 from google.adk.artifacts import InMemoryArtifactService
 from google.adk.runners import Runner
-from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.genai import types
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.agent import app as default_adk_app
 from app.app_utils import services
+from expense_agent.agent import build_expense_workflow
 from expense_agent.auth import (
     SESSION_COOKIE_NAME,
     AuthenticatedUser,
@@ -64,8 +67,13 @@ from expense_agent.auth import (
     validate_session_secret,
     verify_session_cookie_value,
 )
-from expense_agent.config import DEFAULT_CONFIG
+from expense_agent.config import DEFAULT_CONFIG, ExpenseWorkflowConfig
+from expense_agent.receipts import (
+    LocalReceiptStore,
+    check_receipt_against_claim,
+)
 from expense_agent.security import sanitize_expense_dict
+from expense_agent.storage import SqliteExpenseStore, SqliteSessionService
 
 load_dotenv()
 
@@ -80,8 +88,6 @@ BASE_DIR = Path(__file__).resolve().parent
 UI_HTML_PATH = BASE_DIR / "static" / "index.html"
 
 # Public routes that do not require an active login session.
-# Every other route (including /api/*, /auth/me, /run, /run_sse, /apps/*, /a2a/*)
-# is blocked with 401 Unauthorized unless signed in.
 _PUBLIC_PATHS: frozenset[str] = frozenset(
     {
         "/",
@@ -113,6 +119,7 @@ class ExpenseSubmissionRequest(BaseModel):
         default="INR", min_length=1, max_length=10, description="Currency code (INR by default)."
     )
     category: str = Field(..., min_length=1, max_length=100)
+    shop: str = Field(default="", max_length=150)
     description: str = Field(..., min_length=1, max_length=2000)
     date: str = Field(..., min_length=1, max_length=200)
     expense_id: str | None = Field(default=None, max_length=64)
@@ -214,6 +221,8 @@ def extract_unresolved_requests(session: Any) -> list[dict[str, Any]]:
                         "ai_reviewed": bool(payload.get("ai_reviewed", True)),
                         "ai_review_note": payload.get("ai_review_note"),
                         "review_reason": payload.get("review_reason"),
+                        "ai_steps": list(payload.get("ai_steps") or []),
+                        "receipt_info": payload.get("receipt_info"),
                         "security_event": bool(payload.get("security_event", False)),
                         "security_report": payload.get("security_report"),
                         "created_at": payload.get("created_at") or event_timestamp,
@@ -318,11 +327,77 @@ def _require_manager(request: Request) -> AuthenticatedUser:
     return user
 
 
+def _db_record_to_pending_item(
+    record: dict[str, Any], *, manager_email: str
+) -> dict[str, Any]:
+    submitter_email = str(record.get("submitter") or "").strip().lower()
+    session_owner = str(record.get("user_id") or "").strip().lower()
+    owner_emails = {e for e in (session_owner, submitter_email) if e}
+
+    return {
+        "session_id": record["session_id"],
+        "user_id": record["user_id"],
+        "call_id": record.get("call_id") or record.get("interrupt_id"),
+        "interrupt_id": record.get("interrupt_id"),
+        "alert_id": record.get("alert_id"),
+        "expense": {
+            "expense_id": record["expense_id"],
+            "amount": record["amount"],
+            "currency": record["currency"],
+            "submitter": record["submitter"],
+            "category": record["category"],
+            "shop": record.get("shop") or "",
+            "description": record["description"],
+            "date": record["date"],
+        },
+        "risk_review": record.get("risk_review"),
+        "ai_reviewed": bool(record.get("ai_reviewed", True)),
+        "ai_review_note": record.get("ai_review_note"),
+        "review_reason": record.get("review_reason"),
+        "ai_steps": list(record.get("ai_steps") or []),
+        "receipt_info": record.get("receipt_info"),
+        "security_event": bool(record.get("security_event", False)),
+        "security_report": record.get("security_report"),
+        "created_at": record.get("created_at"),
+        "is_own_claim": manager_email.lower() in owner_emails,
+    }
+
+
+def _db_record_to_my_claim(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "session_id": record["session_id"],
+        "status": record["status"],
+        "expense": {
+            "expense_id": record["expense_id"],
+            "amount": record["amount"],
+            "currency": record["currency"],
+            "submitter": record["submitter"],
+            "category": record["category"],
+            "shop": record.get("shop") or "",
+            "description": record["description"],
+            "date": record["date"],
+        },
+        "reviewer": record.get("reviewer"),
+        "reason": record.get("reason") or record.get("review_reason"),
+        "ai_reviewed": bool(record.get("ai_reviewed", True)),
+        "ai_review_note": record.get("ai_review_note"),
+        "ai_steps": list(record.get("ai_steps") or []),
+        "receipt_info": record.get("receipt_info"),
+        "security_event": bool(record.get("security_event", False)),
+        "redacted_pii_categories": list(record.get("redacted_pii_categories") or []),
+        "recorded_at": record.get("updated_at") or record.get("created_at"),
+    }
+
+
 def create_app(
     *,
     adk_app: App | None = None,
+    db_path: str | Path | None = None,
+    expense_store: Any | None = None,
     session_service: Any | None = None,
     artifact_service: Any | None = None,
+    receipt_store: Any | None = None,
+    receipt_extractor: Any | None = None,
     token_verifier: TokenVerifier | None = None,
     validate_secret_now: bool = True,
 ) -> FastAPI:
@@ -335,13 +410,60 @@ def create_app(
     if validate_secret_now:
         validate_session_secret()
 
-    resolved_adk_app = adk_app or default_adk_app
+    # Create an isolated temp directory when tests call create_app() with no db_path,
+    # while explicit db_path (or production services) persists cleanly across restarts.
+    temp_dir_handle: tempfile.TemporaryDirectory[str] | None = None
+    if db_path is None and expense_store is None and session_service is None:
+        temp_dir_handle = tempfile.TemporaryDirectory(prefix="expense_app_")
+        effective_db_path = Path(temp_dir_handle.name) / "expenses.db"
+        effective_receipt_dir = Path(temp_dir_handle.name) / "receipts"
+    else:
+        effective_db_path = Path(db_path) if db_path is not None else None
+        effective_receipt_dir = (
+            effective_db_path.parent / "receipts"
+            if effective_db_path is not None
+            else None
+        )
+
+    resolved_expense_store = (
+        expense_store
+        if expense_store is not None
+        else SqliteExpenseStore(effective_db_path)
+    )
     resolved_session_service = (
-        session_service if session_service is not None else InMemorySessionService()
+        session_service
+        if session_service is not None
+        else SqliteSessionService(effective_db_path)
+    )
+    resolved_receipt_store = (
+        receipt_store
+        if receipt_store is not None
+        else LocalReceiptStore(effective_receipt_dir or "data/receipts")
     )
     resolved_artifact_service = (
         artifact_service if artifact_service is not None else InMemoryArtifactService()
     )
+
+    if adk_app is not None:
+        resolved_adk_app = adk_app
+    else:
+        threshold = float(
+            os.getenv(
+                "AUTO_APPROVE_THRESHOLD",
+                str(DEFAULT_CONFIG.auto_approve_threshold),
+            )
+        )
+        wf_config = ExpenseWorkflowConfig(auto_approve_threshold=threshold)
+        workflow = build_expense_workflow(
+            name="ambient_expense_agent",
+            config=wf_config,
+            expense_store=resolved_expense_store,
+        )
+        resolved_adk_app = App(
+            name="app",
+            root_agent=workflow,
+            resumability_config=ResumabilityConfig(is_resumable=True),
+        )
 
     runner = Runner(
         app=resolved_adk_app,
@@ -352,15 +474,13 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        # Always refuse to boot the server if SESSION_SECRET is unsafe.
         validate_session_secret()
         yield
 
     fastapi_app = FastAPI(
         title="Expense Approval App",
         description="Unified invite-only Expense Submission & Manager Approval App powered by an in-process ADK 2.0 workflow.",
-        version="1.0.0",
-        # Disable interactive OpenAPI docs on the live app so no unauthenticated schema leaks.
+        version="2.0.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -368,10 +488,14 @@ def create_app(
     )
 
     fastapi_app.state.adk_app = resolved_adk_app
+    fastapi_app.state.expense_store = resolved_expense_store
     fastapi_app.state.session_service = resolved_session_service
+    fastapi_app.state.receipt_store = resolved_receipt_store
+    fastapi_app.state.receipt_extractor = receipt_extractor
     fastapi_app.state.artifact_service = resolved_artifact_service
     fastapi_app.state.runner = runner
     fastapi_app.state.token_verifier = token_verifier
+    fastapi_app.state._temp_dir_handle = temp_dir_handle
 
     class RequireLoginMiddleware(BaseHTTPMiddleware):
         """Blocks every non-public route (including /run, /apps/*, /a2a/*) unless signed in."""
@@ -461,27 +585,88 @@ def create_app(
         return {"user": user.to_dict()}
 
     @fastapi_app.post("/api/expenses")
-    async def submit_expense(
-        request: Request,
-        body: ExpenseSubmissionRequest,
-    ) -> dict[str, Any]:
-        """Submits an expense claim as the signed-in employee or manager.
+    async def submit_expense(request: Request) -> dict[str, Any]:
+        """Submits an expense claim (JSON or multipart form with optional receipt photo).
 
         - Submitter email is ALWAYS taken from the verified Google login.
-        - Private numbers (Aadhaar, PAN, SSN, credit cards) are scrubbed BEFORE
-          the claim enters the ADK workflow so originals are never stored in
-          session history or logs.
+        - Duplicate ``expense_id`` is handled only once (idempotent).
+        - Private numbers (Aadhaar, PAN, SSN, card numbers) are scrubbed BEFORE
+          entering the workflow so originals are never stored in session history or logs.
+        - Uploaded receipt photos are cross-checked against amount, date, and shop
+          treating receipt text strictly as untrusted data.
         """
         user = _require_user(request)
         active_runner: Runner = fastapi_app.state.runner
         active_session_service = fastapi_app.state.session_service
+        active_store = fastapi_app.state.expense_store
+        active_receipt_store = fastapi_app.state.receipt_store
         app_name = fastapi_app.state.adk_app.name
+
+        content_type = (request.headers.get("content-type") or "").lower()
+        receipt_bytes: bytes | None = None
+        receipt_filename = ""
+        receipt_mime = ""
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            raw_fields: dict[str, Any] = {
+                "amount": form.get("amount"),
+                "currency": form.get("currency") or "INR",
+                "category": form.get("category") or "",
+                "shop": form.get("shop") or "",
+                "description": form.get("description") or "",
+                "date": form.get("date") or "",
+                "expense_id": form.get("expense_id") or None,
+            }
+            upload = form.get("receipt")
+            if upload is not None and hasattr(upload, "read"):
+                data_bytes = await upload.read()
+                if data_bytes:
+                    receipt_bytes = data_bytes
+                    receipt_filename = str(getattr(upload, "filename", "") or "receipt.jpg")
+                    receipt_mime = str(getattr(upload, "content_type", "") or "image/jpeg")
+        else:
+            try:
+                raw_fields = await request.json()
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=422, detail=f"Invalid JSON payload: {exc}"
+                ) from exc
+
+        try:
+            body = ExpenseSubmissionRequest.model_validate(raw_fields)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
         expense_id = (
             body.expense_id.strip()
             if body.expense_id and body.expense_id.strip()
             else f"EXP-{uuid.uuid4().hex[:8].upper()}"
         )
+
+        # Idempotency: if this exact claim ID already exists, handle it only once.
+        existing = active_store.get_by_expense_id(expense_id)
+        if existing is not None:
+            if existing["submitter"].strip().lower() != user.email.lower():
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Claim ID '{expense_id}' already exists.",
+                )
+            return {
+                "duplicate": True,
+                "status": existing["status"],
+                "session_id": existing["session_id"],
+                "user_id": existing["user_id"],
+                "interrupt_id": existing.get("interrupt_id"),
+                "expense": _db_record_to_my_claim(existing)["expense"],
+                "ai_reviewed": existing["ai_reviewed"],
+                "ai_review_note": existing.get("ai_review_note"),
+                "ai_steps": existing.get("ai_steps") or [],
+                "receipt_info": existing.get("receipt_info"),
+                "security_event": existing["security_event"],
+                "redacted_pii_categories": existing.get("redacted_pii_categories") or [],
+                "message": "Duplicate claim ID ignored — returning the existing claim.",
+            }
 
         # Build claim strictly using the signed-in user's verified email as submitter.
         raw_claim: dict[str, Any] = {
@@ -490,22 +675,52 @@ def create_app(
             "currency": body.currency.strip().upper(),
             "submitter": user.email,
             "category": body.category.strip(),
+            "shop": body.shop.strip(),
             "description": body.description.strip(),
             "date": body.date.strip(),
         }
 
-        # Scrub private numbers BEFORE the claim enters ADK so raw numbers are
-        # never saved in ADK session history or logs.
+        # Scrub private numbers BEFORE entering ADK (never altering submitter email).
         sanitized_claim, redacted_categories = sanitize_expense_dict(raw_claim)
+        pre_steps: list[str] = []
+        if redacted_categories:
+            pre_steps.append(
+                f"Privacy check: removed private numbers ({', '.join(redacted_categories)}) before saving."
+            )
+
+        receipt_info_dict: dict[str, Any] | None = None
+        if receipt_bytes is not None:
+            try:
+                receipt_check = check_receipt_against_claim(
+                    image_bytes=receipt_bytes,
+                    filename=receipt_filename,
+                    content_type=receipt_mime,
+                    claimed_amount=body.amount,
+                    claimed_currency=sanitized_claim["currency"],
+                    claimed_date=sanitized_claim["date"],
+                    claimed_shop=sanitized_claim["shop"],
+                    receipt_store=active_receipt_store,
+                    extractor=fastapi_app.state.receipt_extractor,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+            receipt_info_dict = receipt_check.model_dump()
+            for cat in receipt_check.redacted_pii_categories:
+                if cat not in redacted_categories:
+                    redacted_categories.append(cat)
+            pre_steps.append(f"Receipt check ({receipt_filename}): {receipt_check.summary}")
+            sanitized_claim["_receipt_info"] = receipt_info_dict
+
         if redacted_categories:
             sanitized_claim["_redacted_pii_categories"] = redacted_categories
+        if pre_steps:
+            sanitized_claim["_pre_ai_steps"] = pre_steps
 
         session = await active_session_service.create_session(
             app_name=app_name,
             user_id=user.email,
         )
-
-        import json
 
         envelope_text = json.dumps({"data": sanitized_claim})
         collected_events: list[Any] = []
@@ -525,7 +740,6 @@ def create_app(
             isinstance(structured_outcome, dict)
             and structured_outcome.get("status") == "invalid_event"
         ):
-            # Remove the rejected invalid session so it doesn't clutter history.
             try:
                 await active_session_service.delete_session(
                     app_name=app_name,
@@ -550,166 +764,168 @@ def create_app(
 
         if unresolved:
             pending_item = unresolved[0]
-            return {
-                "status": "pending_approval",
+            exp = pending_item["expense"]
+            record = {
+                "expense_id": exp["expense_id"],
                 "session_id": session.id,
                 "user_id": user.email,
-                "interrupt_id": pending_item["interrupt_id"],
-                "expense": pending_item["expense"],
+                "submitter": exp["submitter"],
+                "amount": exp["amount"],
+                "currency": exp["currency"],
+                "category": exp["category"],
+                "shop": exp.get("shop") or "",
+                "description": exp["description"],
+                "date": exp["date"],
+                "status": "pending_approval",
+                "reviewer": None,
+                "reviewer_email": "",
+                "reason": pending_item.get("review_reason"),
                 "ai_reviewed": pending_item["ai_reviewed"],
                 "ai_review_note": pending_item["ai_review_note"],
                 "review_reason": pending_item["review_reason"],
                 "security_event": pending_item["security_event"],
                 "redacted_pii_categories": redacted_categories,
+                "risk_review": pending_item.get("risk_review"),
+                "security_report": pending_item.get("security_report"),
+                "receipt_info": pending_item.get("receipt_info") or receipt_info_dict,
+                "ai_steps": pending_item.get("ai_steps") or pre_steps,
+                "interrupt_id": pending_item["interrupt_id"],
+                "call_id": pending_item["call_id"],
+                "alert_id": pending_item.get("alert_id"),
+                "created_at": pending_item.get("created_at") or datetime.now(UTC).isoformat(),
+            }
+            active_store.save_claim(record)
+            return {
+                "duplicate": False,
+                "status": "pending_approval",
+                "session_id": session.id,
+                "user_id": user.email,
+                "interrupt_id": pending_item["interrupt_id"],
+                "expense": exp,
+                "ai_reviewed": pending_item["ai_reviewed"],
+                "ai_review_note": pending_item["ai_review_note"],
+                "review_reason": pending_item["review_reason"],
+                "ai_steps": record["ai_steps"],
+                "receipt_info": record["receipt_info"],
+                "security_event": pending_item["security_event"],
+                "redacted_pii_categories": redacted_categories,
                 "message": summary_text,
             }
 
+        outcome_dict = (
+            structured_outcome if isinstance(structured_outcome, dict) else {}
+        )
+        exp = outcome_dict.get("expense") or sanitized_claim
+        record = {
+            "expense_id": exp["expense_id"],
+            "session_id": session.id,
+            "user_id": user.email,
+            "submitter": exp["submitter"],
+            "amount": exp["amount"],
+            "currency": exp["currency"],
+            "category": exp["category"],
+            "shop": exp.get("shop") or "",
+            "description": exp["description"],
+            "date": exp["date"],
+            "status": outcome_dict.get("status", "auto_approved"),
+            "reviewer": outcome_dict.get("reviewer"),
+            "reviewer_email": outcome_dict.get("reviewer_email") or "",
+            "reason": outcome_dict.get("reason"),
+            "ai_reviewed": outcome_dict.get("ai_reviewed", False),
+            "ai_review_note": outcome_dict.get("ai_review_note"),
+            "review_reason": None,
+            "security_event": outcome_dict.get("security_event", False),
+            "redacted_pii_categories": redacted_categories,
+            "risk_review": outcome_dict.get("risk_review"),
+            "security_report": outcome_dict.get("security_report"),
+            "receipt_info": outcome_dict.get("receipt_info") or receipt_info_dict,
+            "ai_steps": outcome_dict.get("ai_steps") or pre_steps,
+            "interrupt_id": None,
+            "call_id": None,
+            "alert_id": outcome_dict.get("alert_id"),
+            "created_at": outcome_dict.get("recorded_at") or datetime.now(UTC).isoformat(),
+        }
+        active_store.save_claim(record)
+
         return {
-            "status": (
-                structured_outcome.get("status", "completed")
-                if isinstance(structured_outcome, dict)
-                else "completed"
-            ),
+            "duplicate": False,
+            "status": record["status"],
             "session_id": session.id,
             "user_id": user.email,
             "outcome": structured_outcome,
+            "ai_steps": record["ai_steps"],
+            "receipt_info": record["receipt_info"],
             "redacted_pii_categories": redacted_categories,
             "message": summary_text,
         }
 
+    @fastapi_app.get("/api/receipts/{expense_id}")
+    async def get_receipt_photo(expense_id: str, request: Request) -> Response:
+        """Serves an uploaded receipt photo to a manager or the claim's owner."""
+        user = _require_user(request)
+        record = fastapi_app.state.expense_store.get_by_expense_id(expense_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Claim not found.")
+
+        is_owner = record["submitter"].strip().lower() == user.email.lower()
+        if user.role != "manager" and not is_owner:
+            raise HTTPException(status_code=403, detail="Access denied.")
+
+        receipt_info = record.get("receipt_info") or {}
+        location = receipt_info.get("storage_location")
+        if not location:
+            raise HTTPException(status_code=404, detail="No receipt photo for this claim.")
+
+        img_bytes = fastapi_app.state.receipt_store.load(location)
+        if img_bytes is None:
+            raise HTTPException(status_code=404, detail="Receipt photo file not found.")
+
+        return Response(
+            content=img_bytes,
+            media_type=str(receipt_info.get("content_type") or "image/jpeg"),
+        )
+
     @fastapi_app.get("/api/my-expenses")
     async def list_my_expenses(request: Request) -> dict[str, Any]:
-        """Lists claims submitted by the currently signed-in user."""
+        """Lists claims submitted by the currently signed-in user from persistent storage."""
         user = _require_user(request)
-        active_session_service = fastapi_app.state.session_service
-        app_name = fastapi_app.state.adk_app.name
-
-        list_resp = await active_session_service.list_sessions(
-            app_name=app_name,
-            user_id=user.email,
-        )
-        sessions = _get_field(list_resp, "sessions", default=[]) or []
-        claims: list[dict[str, Any]] = []
-
-        for summary in reversed(sessions):
-            sess_id = str(_get_field(summary, "id", default=""))
-            if not sess_id:
-                continue
-            full_session = await active_session_service.get_session(
-                app_name=app_name,
-                user_id=user.email,
-                session_id=sess_id,
-            )
-            if full_session is None:
-                continue
-            state = _get_field(full_session, "state", default={}) or {}
-            outcome = state.get("outcome")
-            expense = state.get("expense")
-            alert = state.get("alert")
-            unresolved = extract_unresolved_requests(full_session)
-
-            if isinstance(outcome, dict) and outcome.get("status") != "invalid_event":
-                claims.append(
-                    {
-                        "session_id": sess_id,
-                        "status": outcome.get("status"),
-                        "expense": outcome.get("expense") or expense,
-                        "reviewer": outcome.get("reviewer"),
-                        "reason": outcome.get("reason"),
-                        "ai_reviewed": outcome.get("ai_reviewed", True),
-                        "ai_review_note": outcome.get("ai_review_note"),
-                        "security_event": outcome.get("security_event", False),
-                        "redacted_pii_categories": outcome.get(
-                            "redacted_pii_categories", []
-                        ),
-                        "recorded_at": outcome.get("recorded_at"),
-                    }
-                )
-            elif unresolved:
-                item = unresolved[0]
-                claims.append(
-                    {
-                        "session_id": sess_id,
-                        "status": "pending_approval",
-                        "expense": item.get("expense") or expense,
-                        "reviewer": None,
-                        "reason": item.get("review_reason")
-                        or (alert.get("review_reason") if isinstance(alert, dict) else None)
-                        or "Waiting for manager review.",
-                        "ai_reviewed": item.get("ai_reviewed", True),
-                        "ai_review_note": item.get("ai_review_note"),
-                        "security_event": item.get("security_event", False),
-                        "redacted_pii_categories": (
-                            (item.get("security_report") or {}).get(
-                                "redacted_categories", []
-                            )
-                        ),
-                        "recorded_at": item.get("created_at"),
-                    }
-                )
-
+        rows = fastapi_app.state.expense_store.list_by_submitter(user.email, limit=50)
+        claims = [_db_record_to_my_claim(r) for r in rows]
         return {"claims": claims, "count": len(claims)}
 
     @fastapi_app.get("/api/pending")
     async def list_pending_approvals(request: Request) -> dict[str, Any]:
-        """Lists all unresolved manager approval requests across sessions (managers only)."""
+        """Lists all unresolved manager approval requests from persistent storage (managers only)."""
         manager = _require_manager(request)
-        active_session_service = fastapi_app.state.session_service
-        app_name = fastapi_app.state.adk_app.name
+        active_store = fastapi_app.state.expense_store
 
-        list_resp = await active_session_service.list_sessions(
-            app_name=app_name,
-            user_id=None,
-        )
-        sessions = _get_field(list_resp, "sessions", default=[]) or []
-        pending_items: list[dict[str, Any]] = []
-        recent_decisions: list[dict[str, Any]] = []
-
-        for summary in reversed(sessions):
-            sess_id = str(_get_field(summary, "id", default=""))
-            sess_user = str(_get_field(summary, "user_id", "userId", default=""))
-            if not sess_id or not sess_user:
-                continue
-
-            full_session = await active_session_service.get_session(
-                app_name=app_name,
-                user_id=sess_user,
-                session_id=sess_id,
-            )
-            if full_session is None:
-                continue
-
-            unresolved = extract_unresolved_requests(full_session)
-            if unresolved:
-                for item in unresolved:
-                    submitter_email = str(
-                        (item.get("expense") or {}).get("submitter") or ""
-                    ).strip().lower()
-                    owner_emails = {
-                        e for e in (sess_user.strip().lower(), submitter_email) if e
-                    }
-                    item["is_own_claim"] = manager.email.lower() in owner_emails
-                    pending_items.append(item)
-            else:
-                state = _get_field(full_session, "state", default={}) or {}
-                outcome = state.get("outcome")
-                if isinstance(outcome, dict) and outcome.get("status") in {
-                    "auto_approved",
-                    "approved",
-                    "rejected",
-                }:
-                    recent_decisions.append(
-                        {
-                            "session_id": sess_id,
-                            "user_id": sess_user,
-                            **outcome,
-                        }
-                    )
+        pending_rows = active_store.list_pending()
+        pending_items = [
+            _db_record_to_pending_item(r, manager_email=manager.email)
+            for r in pending_rows
+        ]
+        recent_rows = active_store.list_recent_decisions(limit=20)
+        recent_decisions = [
+            {
+                "session_id": r["session_id"],
+                "user_id": r["user_id"],
+                "status": r["status"],
+                "reviewer": r.get("reviewer"),
+                "reviewer_email": r.get("reviewer_email"),
+                "reason": r.get("reason"),
+                "ai_reviewed": r.get("ai_reviewed", True),
+                "ai_review_note": r.get("ai_review_note"),
+                "ai_steps": r.get("ai_steps") or [],
+                "expense": _db_record_to_my_claim(r)["expense"],
+                "recorded_at": r.get("updated_at"),
+            }
+            for r in recent_rows
+        ]
 
         return {
             "pending": pending_items,
             "count": len(pending_items),
-            "recent_decisions": recent_decisions[:20],
+            "recent_decisions": recent_decisions,
             "manager": manager.to_dict(),
         }
 
@@ -724,6 +940,16 @@ def create_app(
             found = await active_session_service.get_session(
                 app_name=app_name,
                 user_id=hinted_user_id,
+                session_id=session_id,
+            )
+            if found is not None:
+                return found
+
+        db_rec = fastapi_app.state.expense_store.get_by_session_id(session_id)
+        if db_rec and db_rec.get("user_id"):
+            found = await active_session_service.get_session(
+                app_name=app_name,
+                user_id=db_rec["user_id"],
                 session_id=session_id,
             )
             if found is not None:
@@ -750,17 +976,10 @@ def create_app(
         body: ActionRequest,
         request: Request,
     ) -> dict[str, Any]:
-        """Resumes a paused in-process ADK workflow with a signed-in manager's decision.
-
-        - Only signed-in managers may call this route.
-        - Sends ``{"decision": "approved" | "rejected", "reviewer": ..., "reviewer_email": ..., "notes": ...}``
-          matching the workflow's ``HumanDecision`` schema.
-        - Uses the session's REAL ``user_id`` (never hardcoded ``default-user``).
-        - Takes reviewer's name and email strictly from the verified Google login.
-        - Blocks self-approval strictly by email match (403 Forbidden).
-        """
+        """Resumes a paused in-process ADK workflow with a signed-in manager's decision."""
         manager = _require_manager(request)
         active_runner: Runner = fastapi_app.state.runner
+        active_store = fastapi_app.state.expense_store
 
         full_session = await _find_session_for_action(session_id, body.user_id)
         if full_session is None:
@@ -790,8 +1009,8 @@ def create_app(
         submitter_email = str(expense.get("submitter") or "").strip().lower()
         session_owner_email = session_user_id.strip().lower()
 
-        # Self-approval check strictly by email only — compares the reviewer
-        # against the email that owns the session (and the claim's submitter).
+        # Self-approval check strictly by email only — compares reviewer against
+        # the email that owns the session (and the claim's submitter).
         owner_emails = {e for e in (session_owner_email, submitter_email) if e}
         if manager.email.lower() in owner_emails:
             raise HTTPException(
@@ -829,6 +1048,58 @@ def create_app(
 
         review_summary, structured_outcome = extract_review_summary(collected_events)
 
+        # Persist the completed decision to the database so restarts lose nothing.
+        existing = active_store.get_by_session_id(session_id) or {}
+        outcome_dict = structured_outcome if isinstance(structured_outcome, dict) else {}
+        final_exp = outcome_dict.get("expense") or expense
+        if final_exp.get("expense_id"):
+            active_store.save_claim(
+                {
+                    **existing,
+                    "expense_id": final_exp["expense_id"],
+                    "session_id": session_id,
+                    "user_id": session_user_id,
+                    "submitter": final_exp.get("submitter") or session_user_id,
+                    "amount": final_exp.get("amount", existing.get("amount", 0.0)),
+                    "currency": final_exp.get("currency", existing.get("currency", "INR")),
+                    "category": final_exp.get("category", existing.get("category", "")),
+                    "shop": final_exp.get("shop", existing.get("shop", "")),
+                    "description": final_exp.get("description", existing.get("description", "")),
+                    "date": final_exp.get("date", existing.get("date", "")),
+                    "status": outcome_dict.get("status", body.decision),
+                    "reviewer": manager.name,
+                    "reviewer_email": manager.email,
+                    "reason": outcome_dict.get("reason") or review_summary,
+                    "ai_reviewed": outcome_dict.get(
+                        "ai_reviewed", existing.get("ai_reviewed", True)
+                    ),
+                    "ai_review_note": outcome_dict.get(
+                        "ai_review_note", existing.get("ai_review_note")
+                    ),
+                    "ai_steps": outcome_dict.get("ai_steps")
+                    or existing.get("ai_steps")
+                    or [],
+                    "receipt_info": outcome_dict.get("receipt_info")
+                    or existing.get("receipt_info"),
+                    "security_event": outcome_dict.get(
+                        "security_event", existing.get("security_event", False)
+                    ),
+                    "redacted_pii_categories": outcome_dict.get(
+                        "redacted_pii_categories",
+                        existing.get("redacted_pii_categories") or [],
+                    ),
+                    "risk_review": outcome_dict.get(
+                        "risk_review", existing.get("risk_review")
+                    ),
+                    "security_report": outcome_dict.get(
+                        "security_report", existing.get("security_report")
+                    ),
+                    "interrupt_id": None,
+                    "call_id": None,
+                    "alert_id": outcome_dict.get("alert_id") or existing.get("alert_id"),
+                }
+            )
+
         return {
             "status": "completed",
             "session_id": session_id,
@@ -846,7 +1117,9 @@ def create_app(
 
 
 app: FastAPI = create_app(
+    expense_store=services.get_expense_store(),
     session_service=services.get_session_service(),
+    receipt_store=services.get_receipt_store(),
     artifact_service=services.get_artifact_service(),
     validate_secret_now=False,
 )

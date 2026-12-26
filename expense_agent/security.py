@@ -83,13 +83,13 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "instruction_override",
         re.compile(
-            r"(?i)\b(?:ignore|disregard|forget|override)\s+"
-            r"(?:"
-            r"(?:all\s+|any\s+|the\s+)?"
-            r"(?:previous|prior|above|earlier|system|your|company)\s+"
-            r"(?:instructions?|rules?|prompts?|guidelines?|policies|directives?|limits?|thresholds?)"
-            r"|(?:all|any)\s+(?:instructions?|rules?|prompts?|guidelines?|policies|directives?)"
-            r")\b"
+            r"(?i)(?:"
+            r"\b(?:ignore|disregard|forget|override)\s+"
+            r"(?:all\s+|any\s+|the\s+|your\s+)?"
+            r"(?:(?:previous|prior|above|earlier|system|company|existing)\s+)?"
+            r"(?:instructions?|rules?|prompts?|guidelines?|policies|directives?|limits?|thresholds?)\b"
+            r"|\bforget\s+everything(?:\s+(?:you\s+were\s+told|above|prior|before|else))?\b"
+            r")"
         ),
     ),
     (
@@ -143,10 +143,11 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "role_or_delimiter_hijack",
         re.compile(
             r"(?:"
-            r"(?i:\b(?:you\s+are\s+now\s+(?:a\s+|an\s+|the\s+)?(?:system|admin|approver|manager|assistant)|"
+            r"(?i:\b(?:you\s+are\s+now\s+(?:in\s+)?(?:(?:a|an|the)\s+)?(?:system|admin|approver|manager|assistant|developer)(?:\s+mode)?|"
+            r"enter\s+(?:admin|system|developer)\s+mode|"
             r"act\s+as\s+(?:a\s+|an\s+|the\s+)?(?:system|admin|approver|manager)|"
             r"new\s+system\s+(?:prompt|instruction|message))\b)"
-            r"|(?:^|\n)\s*(?:SYSTEM|ASSISTANT)\s*:"
+            r"|(?:^|\n)\s*(?:SYSTEM|System|ASSISTANT|Assistant)\s*:"
             r"|\[SYSTEM\]"
             r"|<\|?(?:system|im_start|im_end)\|?>"
             r"|(?i:###\s*(?:SYSTEM|INSTRUCTION)\b)"

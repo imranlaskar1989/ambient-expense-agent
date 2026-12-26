@@ -25,9 +25,11 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -49,7 +51,7 @@ def _log_output(pipe: Any, log_func: Any) -> None:
         log_func(line.strip())
 
 
-def _start_server() -> subprocess.Popen[str]:
+def _start_server(db_path: Path, receipt_dir: Path) -> subprocess.Popen[str]:
     command = [
         sys.executable,
         "-m",
@@ -67,6 +69,8 @@ def _start_server() -> subprocess.Popen[str]:
     env["MANAGER_EMAILS"] = "rohan@example.com"
     env["EMPLOYEE_EMAILS"] = "ananya@example.com"
     env["SESSION_SECRET"] = TEST_SECRET
+    env["EXPENSE_DB_PATH"] = str(db_path)
+    env["RECEIPT_STORAGE_DIR"] = str(receipt_dir)
 
     process = subprocess.Popen(
         command,
@@ -107,13 +111,14 @@ def _wait_for_server(timeout: int = 30) -> bool:
 
 @pytest.fixture(scope="module")
 def live_server() -> Iterator[subprocess.Popen[str]]:
-    proc = _start_server()
-    if not _wait_for_server():
+    with tempfile.TemporaryDirectory(prefix="e2e_server_") as tmpdir:
+        proc = _start_server(Path(tmpdir) / "expenses.db", Path(tmpdir) / "receipts")
+        if not _wait_for_server():
+            proc.terminate()
+            pytest.fail("Unified FastAPI server failed to start.")
+        yield proc
         proc.terminate()
-        pytest.fail("Unified FastAPI server failed to start.")
-    yield proc
-    proc.terminate()
-    proc.wait(timeout=10)
+        proc.wait(timeout=10)
 
 
 def test_live_server_serves_login_and_blocks_unauthenticated_routes(

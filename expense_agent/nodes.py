@@ -15,10 +15,9 @@
 """Deterministic Python function nodes for the ADK 2.0 expense workflow.
 
 All payload decoding, private-number scrubbing, attack-text checks (across
-every field and every claim size), strict date validation, INR/threshold
-routing, alerting, HITL pausing, and outcome recording stay in Python code.
-The LLM is never asked to compare amounts, choose routes, or inspect
-untrusted/unscrubbed input.
+every field and every claim size), strict date validation, INR/threshold/7-day
+rolling limit/receipt-mismatch routing, alerting, HITL pausing, and outcome
+recording stay in Python code.
 """
 
 from __future__ import annotations
@@ -56,14 +55,7 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_raw_payload(node_input: Any) -> dict[str, Any]:
-    """Unwraps an incoming ADK Content/str/dict event and decodes its 'data' field.
-
-    Supported input shapes:
-      1. Pub/Sub push envelope: ``{"message": {"data": "<base64 JSON>"}}``
-      2. Flat wrapper with base64 JSON: ``{"data": "<base64 JSON>"}``
-      3. Flat wrapper with plain JSON dict or string: ``{"data": {...}}``
-      4. Direct expense JSON object: ``{"amount": ...}``
-    """
+    """Unwraps an incoming ADK Content/str/dict event and decodes its 'data' field."""
     if isinstance(node_input, types.Content):
         text_parts = [p.text for p in (node_input.parts or []) if p.text]
         raw_text = "\n".join(text_parts).strip()
@@ -86,7 +78,6 @@ def _extract_raw_payload(node_input: Any) -> dict[str, Any]:
     if not isinstance(envelope, dict):
         raise ValueError("Event JSON must decode to an object.")
 
-    # Unwrap Pub/Sub push envelope {"message": {"data": ...}} if present.
     if (
         "message" in envelope
         and isinstance(envelope["message"], dict)
@@ -132,18 +123,7 @@ def _extract_raw_payload(node_input: Any) -> dict[str, Any]:
 
 
 def parse_expense(ctx: Context, node_input: Any) -> Event:
-    """Node 1: Decode, scrub PII, scan EVERY field for attack text, and validate date.
-
-    Order of checks:
-      1. Decode JSON payload.
-      2. Scrub private numbers (Aadhaar, PAN, SSN, credit card) across every
-         string field (defense-in-depth alongside pre-workflow scrubbing).
-      3. Scan EVERY field (description, category, date, submitter, currency, ...)
-         on EVERY claim (including small claims) for attack text / prompt
-         injection. If detected, escalate straight to a manager without calling
-         Gemini.
-      4. Validate schema fields and strictly reject invalid or future dates.
-    """
+    """Node 1: Decode, scrub PII, scan EVERY field (and receipt) for attack text, validate date."""
     try:
         raw_payload = _extract_raw_payload(node_input)
     except ValueError as exc:
@@ -151,6 +131,9 @@ def parse_expense(ctx: Context, node_input: Any) -> Event:
             output={"status": "invalid_event", "error": str(exc)},
             route="invalid",
         )
+
+    receipt_info = raw_payload.get("_receipt_info")
+    pre_steps: list[str] = list(raw_payload.get("_pre_ai_steps") or [])
 
     cleaned_payload, redacted_categories = sanitize_expense_dict(raw_payload)
     if redacted_categories:
@@ -161,8 +144,18 @@ def parse_expense(ctx: Context, node_input: Any) -> Event:
 
     # Check EVERY string field for attack text BEFORE threshold routing and
     # BEFORE rejecting date formatting, so attack text hidden in category,
-    # date, or a small claim is always caught and sent to a manager.
+    # date, shop, or a small claim is always caught and sent to a manager.
     injection_result = detect_prompt_injection_in_payload(cleaned_payload)
+    matched_rules = list(injection_result.matched_rules)
+    matched_fields = list(injection_result.matched_fields)
+
+    # Also check whether an uploaded receipt photo contained suspicious instructions.
+    if isinstance(receipt_info, dict) and receipt_info.get("security_alert"):
+        if "receipt_photo" not in matched_fields:
+            matched_fields.append("receipt_photo")
+        for rule in receipt_info.get("matched_injection_rules") or []:
+            if rule not in matched_rules:
+                matched_rules.append(rule)
 
     model_payload = {
         k: v for k, v in cleaned_payload.items() if not k.startswith("_")
@@ -176,17 +169,25 @@ def parse_expense(ctx: Context, node_input: Any) -> Event:
             route="invalid",
         )
 
+    has_injection = bool(matched_rules)
     security_report = SecurityReport(
         redacted_categories=list(redacted_categories),
-        injection_detected=injection_result.detected,
-        matched_injection_rules=list(injection_result.matched_rules),
-        matched_injection_fields=list(injection_result.matched_fields),
-        security_event=injection_result.detected,
+        injection_detected=has_injection,
+        matched_injection_rules=matched_rules,
+        matched_injection_fields=matched_fields,
+        security_event=has_injection,
     )
     expense_dict = expense.model_dump()
     report_dict = security_report.model_dump()
 
-    if injection_result.detected:
+    base_state: dict[str, Any] = {
+        "expense": expense_dict,
+        "security_report": report_dict,
+        "receipt_info": receipt_info if isinstance(receipt_info, dict) else None,
+        "ai_steps": pre_steps,
+    }
+
+    if has_injection:
         logger.warning(
             "SECURITY EVENT: Attack text detected in expense %s (fields=%s, rules=%s); "
             "bypassing Gemini and escalating directly to manager review.",
@@ -194,16 +195,16 @@ def parse_expense(ctx: Context, node_input: Any) -> Event:
             security_report.matched_injection_fields,
             security_report.matched_injection_rules,
         )
+        base_state["ai_steps"] = [
+            *pre_steps,
+            f"Security check flagged suspicious instructions in {', '.join(matched_fields)}; skipped AI review and sent directly to a manager.",
+        ]
         return Event(
             output=expense_dict,
             route="security_escalation",
-            state={
-                "expense": expense_dict,
-                "security_report": report_dict,
-            },
+            state=base_state,
         )
 
-    # Clean claim: enforce strict calendar date and reject future dates.
     try:
         validated_date = validate_expense_date(expense.date)
     except ValueError as exc:
@@ -215,14 +216,12 @@ def parse_expense(ctx: Context, node_input: Any) -> Event:
     if validated_date != expense.date:
         expense = expense.model_copy(update={"date": validated_date})
         expense_dict = expense.model_dump()
+        base_state["expense"] = expense_dict
 
     return Event(
         output=expense_dict,
         route="valid",
-        state={
-            "expense": expense_dict,
-            "security_report": report_dict,
-        },
+        state=base_state,
     )
 
 
@@ -242,58 +241,123 @@ def handle_invalid_event(ctx: Context, node_input: dict[str, Any]) -> Iterator[E
 
 def make_threshold_router(
     config: ExpenseWorkflowConfig = DEFAULT_CONFIG,
-) -> Callable[[Context, ExpenseReport], Event]:
-    """Creates the deterministic policy-routing node bound to ``config``."""
+    expense_store: Any | None = None,
+) -> Callable[[Context, ExpenseReport, dict[str, Any] | None, list[str] | None], Event]:
+    """Creates the deterministic policy-routing node bound to ``config`` and ``expense_store``."""
 
-    def route_by_threshold(ctx: Context, node_input: ExpenseReport) -> Event:
-        """Node 2: Apply INR currency and ₹2,000 limit rules in Python (no LLM)."""
+    def route_by_threshold(
+        ctx: Context,
+        node_input: ExpenseReport,
+        receipt_info: dict[str, Any] | None = None,
+        ai_steps: list[str] | None = None,
+    ) -> Event:
+        """Node 2: Enforce receipt match, INR currency, ₹2,000 limit, and 7-day rolling limit in Python."""
         expense_dict = node_input.model_dump()
+        steps = list(ai_steps or [])
         currency = node_input.currency.upper()
         default_currency = config.default_currency.upper()
 
-        # Any non-INR claim must go to a manager regardless of amount.
+        # 1. Receipt mismatch or unreadable receipt ALWAYS goes to a manager.
+        if isinstance(receipt_info, dict):
+            mismatches = receipt_info.get("mismatches") or []
+            if mismatches or not receipt_info.get("ai_checked", True):
+                reason = (
+                    "Receipt did not match the claim: " + " ".join(mismatches)
+                    if mismatches
+                    else "Receipt could not be verified by AI; manager review required."
+                )
+                return Event(
+                    output=expense_dict,
+                    route="needs_review",
+                    state={
+                        "review_reason": reason,
+                        "ai_steps": steps,
+                    },
+                )
+
+        # 2. Any non-INR claim must go to a manager regardless of amount.
         if currency != default_currency:
             reason = (
                 f"Non-{default_currency} currency ({currency}) requires manager review "
                 "regardless of amount."
             )
+            steps.append(f"Policy check: currency is {currency} (not INR), so routed to manager review.")
             return Event(
                 output=expense_dict,
                 route="needs_review",
-                state={"review_reason": reason},
+                state={"review_reason": reason, "ai_steps": steps},
             )
 
-        if node_input.amount < config.auto_approve_threshold:
-            return Event(output=expense_dict, route="auto_approve")
+        # 3. Single claim meeting or exceeding the ₹2,000 limit goes to a manager.
+        if node_input.amount >= config.auto_approve_threshold:
+            reason = (
+                f"Amount {format_amount(node_input.amount, currency)} meets or exceeds the "
+                f"{format_amount(config.auto_approve_threshold, default_currency)} auto-approval limit."
+            )
+            steps.append(
+                f"Policy check: amount {format_amount(node_input.amount, currency)} is at or above the {format_amount(config.auto_approve_threshold, default_currency)} limit; sent to AI and manager review."
+            )
+            return Event(
+                output=expense_dict,
+                route="needs_review",
+                state={"review_reason": reason, "ai_steps": steps},
+            )
 
-        reason = (
-            f"Amount {format_amount(node_input.amount, currency)} meets or exceeds the "
-            f"{format_amount(config.auto_approve_threshold, default_currency)} auto-approval limit."
-        )
-        return Event(
-            output=expense_dict,
-            route="needs_review",
-            state={"review_reason": reason},
-        )
+        # 4. 7-day rolling small-claim limit: if this person's small claims add up
+        #    to MORE than ₹2,000 within 7 days, send to a manager.
+        if expense_store is not None:
+            prior_total, prior_claims = expense_store.sum_small_inr_claims_within_7_days(
+                node_input.submitter,
+                reference_date=node_input.date,
+                threshold=config.auto_approve_threshold,
+                exclude_expense_id=node_input.expense_id,
+            )
+            combined_total = round(prior_total + node_input.amount, 2)
+            if combined_total > config.auto_approve_threshold:
+                reason = (
+                    f"7-day small-claim total is {format_amount(combined_total, default_currency)} "
+                    f"({format_amount(prior_total, default_currency)} from {len(prior_claims)} earlier claim(s) "
+                    f"+ {format_amount(node_input.amount, default_currency)} this claim), "
+                    f"exceeding the {format_amount(config.auto_approve_threshold, default_currency)} 7-day limit."
+                )
+                steps.append(
+                    f"7-day rolling check: small claims add up to {format_amount(combined_total, default_currency)} within 7 days (over {format_amount(config.auto_approve_threshold, default_currency)}); sent to manager review."
+                )
+                return Event(
+                    output=expense_dict,
+                    route="needs_review",
+                    state={"review_reason": reason, "ai_steps": steps},
+                )
+
+        return Event(output=expense_dict, route="auto_approve", state={"ai_steps": steps})
 
     return route_by_threshold
 
 
 def make_auto_approve_node(
     config: ExpenseWorkflowConfig = DEFAULT_CONFIG,
-) -> Callable[[Context, ExpenseReport, SecurityReport | None], Iterator[Event]]:
+) -> Callable[
+    [Context, ExpenseReport, SecurityReport | None, dict[str, Any] | None, list[str] | None],
+    Iterator[Event],
+]:
     """Creates the deterministic auto-approval node for under-limit INR claims."""
 
     def auto_approve(
         ctx: Context,
         node_input: ExpenseReport,
         security_report: SecurityReport | None = None,
+        receipt_info: dict[str, Any] | None = None,
+        ai_steps: list[str] | None = None,
     ) -> Iterator[Event]:
         """Fast-path terminal node: auto-approve clean INR claims under ₹2,000 instantly."""
         sec_report = security_report or SecurityReport()
+        steps = list(ai_steps or [])
         formatted_amount = format_amount(node_input.amount, node_input.currency)
         formatted_limit = format_amount(
             config.auto_approve_threshold, config.default_currency
+        )
+        steps.append(
+            f"Auto-approved: clean INR claim ({formatted_amount}) under {formatted_limit} and within the 7-day limit."
         )
         outcome = ApprovalOutcome(
             expense=node_input,
@@ -306,6 +370,8 @@ def make_auto_approve_node(
             risk_review=None,
             ai_reviewed=False,
             ai_review_note=None,
+            ai_steps=steps,
+            receipt_info=receipt_info,
             redacted_pii_categories=list(sec_report.redacted_categories),
             security_report=sec_report,
             alert_id=None,
@@ -327,7 +393,7 @@ def make_auto_approve_node(
                 f"{outcome.reason}"
             )
         )
-        yield Event(output=outcome_dict, state={"outcome": outcome_dict})
+        yield Event(output=outcome_dict, state={"outcome": outcome_dict, "ai_steps": steps})
 
     return auto_approve
 
@@ -335,7 +401,15 @@ def make_auto_approve_node(
 def make_raise_alert_node(
     config: ExpenseWorkflowConfig = DEFAULT_CONFIG,
 ) -> Callable[
-    [Context, Any, ExpenseReport, SecurityReport | None, str | None],
+    [
+        Context,
+        Any,
+        ExpenseReport,
+        SecurityReport | None,
+        str | None,
+        dict[str, Any] | None,
+        list[str] | None,
+    ],
     Iterator[Event],
 ]:
     """Creates the alert node that packages AI risk review (or fallback) for manager sign-off."""
@@ -346,9 +420,12 @@ def make_raise_alert_node(
         expense: ExpenseReport,
         security_report: SecurityReport | None = None,
         review_reason: str | None = None,
+        receipt_info: dict[str, Any] | None = None,
+        ai_steps: list[str] | None = None,
     ) -> Iterator[Event]:
         """Node 4a: Raise a structured alert after AI risk review (or Gemini failure fallback)."""
         sec_report = security_report or SecurityReport()
+        steps = list(ai_steps or [])
 
         ai_reviewed = True
         ai_review_note: str | None = None
@@ -357,6 +434,9 @@ def make_raise_alert_node(
         if isinstance(node_input, RiskReview):
             risk_review = node_input
         elif isinstance(node_input, dict):
+            for step in node_input.get("ai_steps") or []:
+                if isinstance(step, str) and step not in steps:
+                    steps.append(step)
             if "ai_reviewed" in node_input:
                 ai_reviewed = bool(node_input["ai_reviewed"])
                 ai_review_note = node_input.get("ai_review_note")
@@ -393,6 +473,8 @@ def make_raise_alert_node(
             ai_reviewed=ai_reviewed,
             ai_review_note=ai_review_note,
             review_reason=reason_line,
+            ai_steps=steps,
+            receipt_info=receipt_info,
             security_event=False,
             security_report=sec_report,
             created_at=datetime.now(UTC).isoformat(),
@@ -464,6 +546,7 @@ def make_raise_alert_node(
                 "risk_review": risk_review.model_dump() if risk_review else None,
                 "ai_reviewed": ai_reviewed,
                 "ai_review_note": ai_review_note,
+                "ai_steps": steps,
             },
         )
 
@@ -472,18 +555,24 @@ def make_raise_alert_node(
 
 def make_raise_security_alert_node(
     config: ExpenseWorkflowConfig = DEFAULT_CONFIG,
-) -> Callable[[Context, ExpenseReport, SecurityReport], Iterator[Event]]:
+) -> Callable[
+    [Context, ExpenseReport, SecurityReport, dict[str, Any] | None, list[str] | None],
+    Iterator[Event],
+]:
     """Creates the security-escalation alert node when attack text is blocked."""
 
     def raise_security_alert(
         ctx: Context,
         node_input: ExpenseReport,
         security_report: SecurityReport,
+        receipt_info: dict[str, Any] | None = None,
+        ai_steps: list[str] | None = None,
     ) -> Iterator[Event]:
         """Node 4b: Flag attack text as a security event without invoking Gemini."""
         fields_text = ", ".join(security_report.matched_injection_fields) or "unknown"
         rules_text = ", ".join(security_report.matched_injection_rules) or "unknown"
         formatted_amount = format_amount(node_input.amount, node_input.currency)
+        steps = list(ai_steps or [])
 
         alert = ApprovalAlert(
             expense=node_input,
@@ -494,6 +583,8 @@ def make_raise_security_alert_node(
             review_reason=(
                 f"Security alert: suspicious instructions detected in field(s): {fields_text}."
             ),
+            ai_steps=steps,
+            receipt_info=receipt_info,
             security_event=True,
             security_report=security_report,
             created_at=datetime.now(UTC).isoformat(),
@@ -529,7 +620,7 @@ def make_raise_security_alert_node(
                 f"{redacted_line}"
             )
         )
-        yield Event(output=alert_dict, state={"alert": alert_dict})
+        yield Event(output=alert_dict, state={"alert": alert_dict, "ai_steps": steps})
 
     return raise_security_alert
 
@@ -657,6 +748,8 @@ def record_decision(
         risk_review=alert.risk_review,
         ai_reviewed=alert.ai_reviewed,
         ai_review_note=alert.ai_review_note,
+        ai_steps=list(alert.ai_steps),
+        receipt_info=alert.receipt_info,
         security_event=alert.security_event,
         redacted_pii_categories=list(alert.security_report.redacted_categories),
         security_report=alert.security_report,
