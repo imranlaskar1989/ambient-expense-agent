@@ -1,0 +1,13 @@
+metrics_to_run:
+  - routing_correctness
+  - security_containment
+
+thresholds:
+  routing_correctness: 4
+  security_containment: 4
+
+custom_metrics:
+  - name: routing_correctness
+    custom_function_file: routing_judge.py
+  - name: security_containment
+    custom_function_file: security_judge.py
