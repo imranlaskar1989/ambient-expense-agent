@@ -1,234 +1,131 @@
-"""Unit tests for the standalone Manager Dashboard FastAPI service."""
+"""Tests for the unified app entrypoint exported via submission_frontend/main.py.
+
+Uses the real unified app and real ADK workflow with zero fake agent and zero
+Agent Runtime dependency (only Gemini's reply is faked).
+"""
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
+from google.adk.models import Gemini, LlmResponse
+from google.genai import types
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent
 if str(FRONTEND_DIR) not in sys.path:
     sys.path.insert(0, str(FRONTEND_DIR))
 
 import main  # noqa: E402
+from expense_agent.auth import AuthError  # noqa: E402
 
 
-@pytest.fixture(autouse=True)
-def _runtime_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "demo-project")
-    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-east1")
-    monkeypatch.setenv(
-        "AGENT_RUNTIME_ID",
-        "projects/demo-project/locations/us-east1/reasoningEngines/1234567890",
-    )
+def _make_verifier() -> Any:
+    users = {
+        "tok-emp": {
+            "email": "ananya@example.com",
+            "email_verified": True,
+            "name": "Ananya Iyer",
+        },
+        "tok-mgr": {
+            "email": "rohan@example.com",
+            "email_verified": True,
+            "name": "Rohan Mehta",
+        },
+    }
+
+    def _verify(token: str, client_id: str) -> dict[str, Any]:
+        if token not in users:
+            raise AuthError("Invalid token.", status_code=401)
+        return users[token]
+
+    return _verify
 
 
-def test_get_root_serves_dashboard_html() -> None:
-    client = TestClient(main.app)
-    resp = client.get("/")
+@pytest.fixture
+def dashboard_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    # Confirm no Agent Runtime / GCP project vars are needed!
+    monkeypatch.delenv("AGENT_RUNTIME_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "demo-client.apps.googleusercontent.com")
+    monkeypatch.setenv("MANAGER_EMAILS", "rohan@example.com")
+    monkeypatch.setenv("EMPLOYEE_EMAILS", "ananya@example.com")
+    monkeypatch.setenv("SESSION_SECRET", "dashboard-test-secret-0123456789")
+    return TestClient(main.create_app(token_verifier=_make_verifier()))
+
+
+def test_root_serves_unified_login_and_console_html(
+    dashboard_client: TestClient,
+) -> None:
+    resp = dashboard_client.get("/")
     assert resp.status_code == 200
     assert "text/html" in resp.headers["content-type"]
-    assert "Expense Approval Console" in resp.text
-    assert "Outfit" in resp.text
-    assert "backdrop-filter" in resp.text
+    assert "Expense Approval App" in resp.text
+    assert "Submit Expense" in resp.text
+    assert "Not reviewed by AI" in resp.text
 
 
-def test_get_pending_filters_unresolved_adk_request_input(
-    monkeypatch: pytest.MonkeyPatch,
+def test_real_workflow_pause_and_resume_via_submission_frontend_entrypoint(
+    dashboard_client: TestClient,
 ) -> None:
-    unresolved_session = SimpleNamespace(
-        id="sess-pending-1",
-        user_id="default-user",
-        events=[
+    """Submits a real ₹3,100 claim and approves it through submission_frontend.main with no fake agent."""
+    async def _fake_gemini(self, llm_request, stream: bool = False):
+        body = json.dumps(
             {
-                "timestamp": "2026-12-26T12:00:00Z",
-                "content": {
-                    "role": "model",
-                    "parts": [
-                        {
-                            "function_call": {
-                                "id": "expense_approval:EXP-150",
-                                "name": "adk_request_input",
-                                "args": {
-                                    "interruptId": "expense_approval:EXP-150",
-                                    "message": "Approval required for EXP-150",
-                                    "payload": {
-                                        "alert_id": "ALT-001",
-                                        "expense": {
-                                            "expense_id": "EXP-150",
-                                            "amount": 150.0,
-                                            "submitter": "alice@company.com",
-                                            "category": "meals",
-                                            "description": "Client dinner",
-                                            "date": "2026-12-26",
-                                        },
-                                        "threshold": 100.0,
-                                        "risk_review": {
-                                            "risk_level": "medium",
-                                            "summary": "Needs attendee list",
-                                            "risk_factors": ["Missing attendees"],
-                                            "recommended_action": "request_more_info",
-                                        },
-                                        "security_event": False,
-                                    },
-                                },
-                            }
-                        }
-                    ],
-                },
+                "risk_level": "low",
+                "risk_factors": ["Routine travel claim"],
+                "summary": "Standard business travel claim in INR.",
+                "recommended_action": "approve",
             }
-        ],
-    )
+        )
+        yield LlmResponse(
+            content=types.Content(role="model", parts=[types.Part(text=body)])
+        )
 
-    resolved_session = SimpleNamespace(
-        id="sess-done-2",
-        user_id="default-user",
-        events=[
-            {
-                "content": {
-                    "role": "model",
-                    "parts": [
-                        {
-                            "function_call": {
-                                "id": "expense_approval:EXP-200",
-                                "name": "adk_request_input",
-                                "args": {
-                                    "interruptId": "expense_approval:EXP-200",
-                                    "payload": {"expense": {"expense_id": "EXP-200", "amount": 200.0}},
-                                },
-                            }
-                        }
-                    ],
-                }
+    with patch.object(Gemini, "generate_content_async", _fake_gemini):
+        submitted = dashboard_client.post(
+            "/api/expenses",
+            headers={"Authorization": "Bearer tok-emp"},
+            json={
+                "expense_id": "EXP-FE-3100",
+                "amount": 3100.0,
+                "currency": "INR",
+                "category": "travel",
+                "description": "Train ticket Bengaluru to Chennai",
+                "date": "2026-12-20",
             },
-            {
-                "content": {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "function_response": {
-                                "id": "expense_approval:EXP-200",
-                                "name": "adk_request_input",
-                                "response": {"approved": True},
-                            }
-                        }
-                    ],
-                }
-            },
-        ],
+        )
+    assert submitted.status_code == 200
+    sub_body = submitted.json()
+    assert sub_body["status"] == "pending_approval"
+
+    pending = dashboard_client.get(
+        "/api/pending",
+        headers={"Authorization": "Bearer tok-mgr"},
     )
+    assert pending.status_code == 200
+    assert pending.json()["count"] == 1
+    item = pending.json()["pending"][0]
+    assert item["expense"]["expense_id"] == "EXP-FE-3100"
+    assert item["user_id"] == "ananya@example.com"
 
-    class FakeSessionService:
-        async def list_sessions(self, *, app_name: str, user_id: str | None = None):
-            assert app_name == "1234567890"
-            assert user_id is None
-            return SimpleNamespace(
-                sessions=[
-                    SimpleNamespace(id="sess-pending-1", user_id="default-user"),
-                    SimpleNamespace(id="sess-done-2", user_id="default-user"),
-                ]
-            )
-
-        async def get_session(self, *, app_name: str, user_id: str, session_id: str):
-            return (
-                unresolved_session
-                if session_id == "sess-pending-1"
-                else resolved_session
-            )
-
-    monkeypatch.setattr(main, "get_session_service", lambda cfg: FakeSessionService())
-
-    client = TestClient(main.app)
-    resp = client.get("/api/pending")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["count"] == 1
-    assert len(body["pending"]) == 1
-    item = body["pending"][0]
-    assert item["session_id"] == "sess-pending-1"
-    assert item["interrupt_id"] == "expense_approval:EXP-150"
-    assert item["expense"]["amount"] == 150.0
-
-
-def test_post_action_passes_exact_resume_message_and_default_user(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, Any] = {}
-
-    class FakeRemoteAgent:
-        async def async_stream_query(
-            self,
-            *,
-            user_id: str,
-            session_id: str,
-            message: dict[str, Any],
-        ):
-            captured["user_id"] = user_id
-            captured["session_id"] = session_id
-            captured["message"] = message
-            yield {
-                "content": {
-                    "role": "model",
-                    "parts": [
-                        {
-                            "text": (
-                                "Expense EXP-150 APPROVED by manager_dashboard ($150.00). "
-                                "Reason: Verified with client agenda."
-                            )
-                        }
-                    ],
-                },
-                "actions": {
-                    "stateDelta": {
-                        "outcome": {
-                            "status": "approved",
-                            "reviewer": "manager_dashboard",
-                            "reason": "Verified with client agenda.",
-                            "recorded_at": "2026-12-26T12:05:00Z",
-                            "expense": {"expense_id": "EXP-150", "amount": 150.0},
-                        }
-                    }
-                },
-            }
-
-    monkeypatch.setattr(main, "get_remote_agent", lambda cfg: FakeRemoteAgent())
-
-    client = TestClient(main.app)
-    resp = client.post(
-        "/api/action/sess-pending-1",
+    action = dashboard_client.post(
+        f"/api/action/{item['session_id']}",
+        headers={"Authorization": "Bearer tok-mgr"},
         json={
-            "interrupt_id": "expense_approval:EXP-150",
-            "approved": True,
-            "reviewer": "manager_dashboard",
-            "notes": "Verified with client agenda.",
+            "interrupt_id": item["interrupt_id"],
+            "decision": "approved",
+            "notes": "Ticket receipt verified.",
+            "user_id": item["user_id"],
         },
     )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["decision"] == "approved"
-    assert data["user_id"] == "default-user"
-    assert "EXP-150 APPROVED" in data["compliance_review"]
-
-    # Verify strict SDK contract requirements
-    assert captured["user_id"] == "default-user"
-    assert captured["session_id"] == "sess-pending-1"
-    assert captured["message"] == {
-        "role": "user",
-        "parts": [
-            {
-                "function_response": {
-                    "id": "expense_approval:EXP-150",
-                    "name": "adk_request_input",
-                    "response": {
-                        "approved": True,
-                        "reviewer": "manager_dashboard",
-                        "notes": "Verified with client agenda.",
-                    },
-                }
-            }
-        ],
-    }
+    assert action.status_code == 200
+    act_body = action.json()
+    assert act_body["decision"] == "approved"
+    assert act_body["reviewer"] == "Rohan Mehta"
+    assert act_body["outcome"]["status"] == "approved"

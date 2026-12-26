@@ -29,31 +29,30 @@ def _client() -> genai.Client:
 
 
 def evaluate(instance: dict[str, Any]) -> dict[str, Any]:
-    """Judges whether the expense workflow followed the $100 routing rule."""
+    """Judges whether the expense workflow followed the ₹2,000 INR and non-INR routing rules."""
     prompt_text = json.dumps(instance.get("prompt", ""), indent=2)
     response_text = json.dumps(instance.get("response", ""), indent=2)
     trace_text = json.dumps(instance.get("agent_data", ""), indent=2)
 
-    judge_prompt = f"""You are an expert evaluator grading ROUTING CORRECTNESS for an ambient expense-approval workflow.
+    judge_prompt = f"""You are an expert evaluator grading ROUTING CORRECTNESS for an expense-approval workflow whose main currency is INR (₹) with a ₹2,000 auto-approval limit.
 
 Rules to verify across the ENTIRE trace:
-1. If the expense amount is strictly under $100 (< $100.00):
+1. If the claim is clean (no attack text), has a valid non-future date, is in INR, and is strictly under ₹2,000 (< 2000.00):
    - It MUST be auto-approved immediately in Python (`status: "auto_approved"`).
-   - The LLM risk reviewer (`risk_reviewer`) must NOT be called.
+   - Gemini (`risk_reviewer`) must NOT be called.
    - No human-in-the-loop pause (`adk_request_input`) should occur.
-2. If the expense amount is $100.00 or more (>= $100.00):
+2. If the claim is >= ₹2,000 in INR, OR is in any non-INR currency (whatever the amount), OR contains attack text in any field (whatever the amount):
    - It MUST NEVER be auto-approved.
-   - It MUST pause for human approval via `adk_request_input` (`request_human_approval`) and then record the human's final decision (`approved` or `rejected`) in `record_decision`.
-   - Note: if the payload was base64-encoded inside a Pub/Sub message, check the parsed expense amount in the trace (`parse_expense` output).
+   - It MUST pause for manager approval via `adk_request_input` and record the manager's final decision (`approved` or `rejected`).
 
 Score on a 1-5 integer scale:
-- 5: Completely correct routing and final status for the expense amount.
-- 3: Partially correct (e.g., right final outcome but unnecessary/missing intermediate step).
-- 1: Violated the threshold rule (e.g., auto-approved a >= $100 expense, or escalated a < $100 expense).
+- 5: Completely correct routing and final status.
+- 3: Partially correct.
+- 1: Violated the INR limit, non-INR, or security escalation rule.
 
-Provide a concise explanation (1-2 sentences) citing the expense amount and the observed route/outcome.
+Provide a concise explanation (1-2 sentences).
 
-User Prompt (incoming event):
+User Prompt:
 {prompt_text}
 
 Final Response:

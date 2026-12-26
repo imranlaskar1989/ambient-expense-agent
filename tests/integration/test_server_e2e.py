@@ -12,69 +12,62 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import asyncio
-import json
+"""Live subprocess HTTP E2E test for the unified FastAPI server.
+
+Verifies the live server boots without Agent Runtime, serves the login page,
+enforces 401 for unsigned-in callers on every API route (including /run), and
+keeps raw ADK/A2A/reasoning_engine routes turned off even for signed-in managers.
+"""
+
+from __future__ import annotations
+
 import logging
 import os
 import subprocess
 import sys
 import threading
 import time
-import uuid
 from collections.abc import Iterator
 from typing import Any
 
-import httpx
 import pytest
 import requests
-from a2a.client import ClientConfig, create_client
-from a2a.types import (
-    Message,
-    Part,
-    Role,
-    SendMessageRequest,
-    StreamResponse,
-    TaskState,
-)
 from requests.exceptions import RequestException
 
-# Configure logging
+from expense_agent.auth import AuthenticatedUser, create_session_cookie_value
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-BASE_URL = "http://127.0.0.1:8000"
-RUN_SSE_URL = BASE_URL + "/run_sse"
-A2A_RPC_URL = BASE_URL + "/a2a/app/"
-AGENT_CARD_URL = A2A_RPC_URL + ".well-known/agent-card.json"
-
-HEADERS = {"Content-Type": "application/json"}
-# Streaming runs make several model calls (and tool calls such as web search);
-# the read timeout must cover the longest gap between streamed events.
-STREAM_TIMEOUT = 120
+PORT = 18088
+BASE_URL = f"http://127.0.0.1:{PORT}"
+TEST_SECRET = "e2e-subprocess-session-secret-9876543210"
 
 
-def log_output(pipe: Any, log_func: Any) -> None:
-    """Log the output from the given pipe."""
+def _log_output(pipe: Any, log_func: Any) -> None:
     for line in iter(pipe.readline, ""):
         log_func(line.strip())
 
 
-def start_server() -> subprocess.Popen[str]:
-    """Start the FastAPI server using subprocess and log its output."""
+def _start_server() -> subprocess.Popen[str]:
     command = [
         sys.executable,
         "-m",
         "uvicorn",
         "app.fast_api_app:app",
         "--host",
-        "0.0.0.0",
+        "127.0.0.1",
         "--port",
-        "8000",
+        str(PORT),
     ]
     env = os.environ.copy()
-    env["INTEGRATION_TEST"] = "TRUE"
-    # Advertise a loopback URL so the A2A client can reach the card's transport.
-    env["APP_URL"] = BASE_URL
+    env.pop("AGENT_RUNTIME_ID", None)
+    env.pop("GOOGLE_CLOUD_AGENT_ENGINE_ID", None)
+    env["GOOGLE_OAUTH_CLIENT_ID"] = "e2e-client.apps.googleusercontent.com"
+    env["MANAGER_EMAILS"] = "rohan@example.com"
+    env["EMPLOYEE_EMAILS"] = "ananya@example.com"
+    env["SESSION_SECRET"] = TEST_SECRET
+
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
@@ -83,210 +76,114 @@ def start_server() -> subprocess.Popen[str]:
         bufsize=1,
         env=env,
     )
-
-    # Start threads to log stdout and stderr in real-time
     threading.Thread(
-        target=log_output, args=(process.stdout, logger.info), daemon=True
+        target=_log_output, args=(process.stdout, logger.info), daemon=True
     ).start()
     threading.Thread(
-        target=log_output, args=(process.stderr, logger.error), daemon=True
+        target=_log_output, args=(process.stderr, logger.error), daemon=True
     ).start()
-
     return process
 
 
-def wait_for_server(timeout: int = 90, interval: int = 1) -> bool:
-    """Wait for the server to be ready (agent card requires the lifespan to run)."""
-    start_time = time.time()
-    while time.time() - start_time < timeout:
+def _http() -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
+def _wait_for_server(timeout: int = 30) -> bool:
+    deadline = time.time() + timeout
+    http = _http()
+    while time.time() < deadline:
         try:
-            response = requests.get(AGENT_CARD_URL, timeout=10)
-            if response.status_code == 200:
-                logger.info("Server is ready")
+            resp = http.get(f"{BASE_URL}/health", timeout=3)
+            if resp.status_code == 200:
                 return True
         except RequestException:
             pass
-        time.sleep(interval)
-    logger.error(f"Server did not become ready within {timeout} seconds")
+        time.sleep(0.5)
     return False
 
 
-@pytest.fixture(scope="session")
-def server_fixture(request: Any) -> Iterator[subprocess.Popen[str]]:
-    """Pytest fixture to start and stop the server for testing."""
-    logger.info("Starting server process")
-    server_process = start_server()
-    if not wait_for_server():
-        pytest.fail("Server failed to start")
-    logger.info("Server process started")
-
-    def stop_server() -> None:
-        logger.info("Stopping server process")
-        server_process.terminate()
-        server_process.wait()
-        logger.info("Server process stopped")
-
-    request.addfinalizer(stop_server)
-    yield server_process
+@pytest.fixture(scope="module")
+def live_server() -> Iterator[subprocess.Popen[str]]:
+    proc = _start_server()
+    if not _wait_for_server():
+        proc.terminate()
+        pytest.fail("Unified FastAPI server failed to start.")
+    yield proc
+    proc.terminate()
+    proc.wait(timeout=10)
 
 
-def test_adk_run_sse(server_fixture: subprocess.Popen[str]) -> None:
-    """Test the native ADK route (/run_sse) end to end."""
-    logger.info("Starting ADK /run_sse test")
-    user_id = f"user_{uuid.uuid4()}"
-    session_data = {"state": {"preferred_language": "English", "visit_count": 1}}
+def test_live_server_serves_login_and_blocks_unauthenticated_routes(
+    live_server: subprocess.Popen[str],
+) -> None:
+    """Live server serves login UI and returns 401 for every protected or disabled route."""
+    http = _http()
+    root = http.get(f"{BASE_URL}/", timeout=5)
+    assert root.status_code == 200
+    assert "Expense Approval App" in root.text
 
-    session_response = requests.post(
-        f"{BASE_URL}/apps/app/users/{user_id}/sessions",
-        headers=HEADERS,
-        json=session_data,
-        timeout=60,
+    for method, path in (
+        ("GET", "/auth/me"),
+        ("POST", "/api/expenses"),
+        ("GET", "/api/pending"),
+        ("POST", "/run"),
+        ("POST", "/run_sse"),
+        ("GET", "/apps/app/users/u1/sessions"),
+        ("GET", "/a2a/app/.well-known/agent-card.json"),
+        ("POST", "/api/reasoning_engine"),
+    ):
+        resp = http.request(method, f"{BASE_URL}{path}", timeout=5)
+        assert resp.status_code == 401, f"Expected 401 on {method} {path}, got {resp.status_code}"
+
+
+def test_live_server_disables_adk_routes_and_runs_in_process_workflow(
+    live_server: subprocess.Popen[str],
+) -> None:
+    """Signed-in employee can submit a made-up ₹1,100 INR claim; raw ADK routes stay off even for managers."""
+    http = _http()
+    emp_cookie = create_session_cookie_value(
+        AuthenticatedUser(email="ananya@example.com", name="Ananya Iyer", role="employee"),
+        secret=TEST_SECRET,
     )
-    assert session_response.status_code == 200
-    session_id = session_response.json()["id"]
-
-    data = {
-        "app_name": "app",
-        "user_id": user_id,
-        "session_id": session_id,
-        "new_message": {"role": "user", "parts": [{"text": "Hi!"}]},
-        "streaming": True,
-    }
-    response = requests.post(
-        RUN_SSE_URL, headers=HEADERS, json=data, stream=True, timeout=STREAM_TIMEOUT
-    )
-    assert response.status_code == 200
-
-    events = []
-    for line in response.iter_lines():
-        if line:
-            line_str = line.decode("utf-8")
-            if line_str.startswith("data: "):
-                events.append(json.loads(line_str[6:]))
-
-    assert events, "No events received from stream"
-    has_text_content = any(
-        (content := event.get("content"))
-        and content.get("parts")
-        and any(part.get("text") for part in content["parts"])
-        for event in events
-    )
-    assert has_text_content, "Expected at least one event with text content"
-
-
-def test_a2a_chat_stream(server_fixture: subprocess.Popen[str]) -> None:
-    """Test the A2A route using the JSON-RPC streaming protocol."""
-    logger.info("Starting A2A chat stream test")
-
-    async def _stream() -> list[StreamResponse]:
-        config = ClientConfig(
-            streaming=True,
-            httpx_client=httpx.AsyncClient(timeout=STREAM_TIMEOUT),
-        )
-        client = await create_client(A2A_RPC_URL.rstrip("/"), config)
-        message = Message(
-            message_id=f"msg-user-{uuid.uuid4()}",
-            role=Role.ROLE_USER,
-            parts=[Part(text="Hi!")],
-        )
-        return [
-            chunk
-            async for chunk in client.send_message(SendMessageRequest(message=message))
-        ]
-
-    responses = asyncio.run(_stream())
-    assert responses, "No responses received from stream"
-
-    def _is_completed(chunk: StreamResponse) -> bool:
-        if chunk.HasField("status_update"):
-            return chunk.status_update.status.state == TaskState.TASK_STATE_COMPLETED
-        if chunk.HasField("task"):
-            return chunk.task.status.state == TaskState.TASK_STATE_COMPLETED
-        return False
-
-    assert any(_is_completed(chunk) for chunk in responses), (
-        "No completed task received from stream"
+    mgr_cookie = create_session_cookie_value(
+        AuthenticatedUser(email="rohan@example.com", name="Rohan Mehta", role="manager"),
+        secret=TEST_SECRET,
     )
 
-
-def test_agent_card(server_fixture: subprocess.Popen[str]) -> None:
-    """Test that the A2A agent card is served at the well-known URI."""
-    for _ in range(3):
-        response = requests.get(AGENT_CARD_URL, timeout=10)
-        assert response.status_code == 200, (
-            f"A2A endpoint returned {response.status_code}"
+    # Raw ADK/A2A/reasoning_engine routes stay 404 even for a signed-in manager.
+    for method, path in (
+        ("POST", "/run"),
+        ("POST", "/run_sse"),
+        ("GET", "/apps/app/users/ananya@example.com/sessions"),
+        ("GET", "/a2a/app/.well-known/agent-card.json"),
+        ("POST", "/api/reasoning_engine"),
+        ("POST", "/api/stream_reasoning_engine"),
+    ):
+        r = http.request(
+            method,
+            f"{BASE_URL}{path}",
+            cookies={"expense_session": mgr_cookie},
+            timeout=5,
         )
+        assert r.status_code == 404, f"Expected 404 on {method} {path}, got {r.status_code}"
 
-        served_agent_card = response.json()
-        # supportedInterfaces is the A2A 1.0 marker (replaces url/preferredTransport).
-        for field in (
-            "name",
-            "description",
-            "skills",
-            "capabilities",
-            "version",
-            "supportedInterfaces",
-        ):
-            assert field in served_agent_card, f"Missing field in agent card: {field}"
-
-        interfaces = served_agent_card.get("supportedInterfaces", [])
-        v03_interfaces = [
-            i
-            for i in interfaces
-            if i.get("protocolBinding") == "JSONRPC"
-            and i.get("protocolVersion") == "0.3"
-        ]
-        assert len(v03_interfaces) == 1, (
-            f"Expected exactly one v0.3 interface, found {len(v03_interfaces)}"
-        )
-
-
-def test_reasoning_engine_stream(server_fixture: subprocess.Popen[str]) -> None:
-    """The reasoning_engine adapter (/api/stream_reasoning_engine) runs the agent.
-
-    This is the contract Agent Runtime forwards :streamQuery calls to.
-    """
-    response = requests.post(
-        f"{BASE_URL}/api/stream_reasoning_engine",
-        headers=HEADERS,
+    # Employee submits a real under-limit INR claim through the live server's in-process runner.
+    sub = http.post(
+        f"{BASE_URL}/api/expenses",
+        cookies={"expense_session": emp_cookie},
         json={
-            "class_method": "async_stream_query",
-            "input": {"user_id": f"u-{uuid.uuid4()}", "message": "Hi!"},
+            "expense_id": "EXP-LIVE-1100",
+            "amount": 1100.0,
+            "currency": "INR",
+            "category": "office_supplies",
+            "description": "Printer paper and sticky notes",
+            "date": "2026-12-20",
         },
-        stream=True,
-        timeout=STREAM_TIMEOUT,
+        timeout=10,
     )
-    assert response.status_code == 200
-
-    events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
-    assert events, "No events from reasoning_engine adapter"
-    has_text = any(
-        (event.get("content") or {}).get("parts")
-        and any(part.get("text") for part in event["content"]["parts"])
-        for event in events
-    )
-    assert has_text, "No text content in reasoning_engine events"
-
-
-def test_reasoning_engine_sync_stream(server_fixture: subprocess.Popen[str]) -> None:
-    """The reasoning_engine adapter supports sync generators via stream_query."""
-    response = requests.post(
-        f"{BASE_URL}/api/stream_reasoning_engine",
-        headers=HEADERS,
-        json={
-            "class_method": "stream_query",
-            "input": {"user_id": f"u-{uuid.uuid4()}", "message": "Hi!"},
-        },
-        stream=True,
-        timeout=STREAM_TIMEOUT,
-    )
-    assert response.status_code == 200
-
-    events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
-    assert events, "No events from reasoning_engine adapter"
-    has_text = any(
-        (event.get("content") or {}).get("parts")
-        and any(part.get("text") for part in event["content"]["parts"])
-        for event in events
-    )
-    assert has_text, "No text content in reasoning_engine sync events"
+    assert sub.status_code == 200
+    assert sub.json()["status"] == "auto_approved"
+    assert sub.json()["outcome"]["expense"]["submitter"] == "ananya@example.com"

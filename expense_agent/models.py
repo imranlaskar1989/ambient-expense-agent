@@ -16,41 +16,99 @@
 
 from __future__ import annotations
 
+import re
 import uuid
+from datetime import date as date_type
+from datetime import datetime
 from typing import Literal
+from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+IST = ZoneInfo("Asia/Kolkata")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def current_ist_date() -> date_type:
+    """Returns today's date in India Standard Time (Asia/Kolkata)."""
+    return datetime.now(IST).date()
+
+
+def validate_expense_date(
+    raw_date: str,
+    *,
+    today: date_type | None = None,
+) -> str:
+    """Validates strict YYYY-MM-DD format and rejects invalid or future dates."""
+    cleaned = raw_date.strip()
+    if not _ISO_DATE_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid expense date '{raw_date}'. Use YYYY-MM-DD format (for example, 2026-12-20)."
+        )
+    try:
+        parsed = date_type.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid calendar date '{raw_date}'. Please enter a real date."
+        ) from exc
+
+    reference_today = today or current_ist_date()
+    if parsed > reference_today:
+        raise ValueError(
+            f"Future expense date '{cleaned}' is not allowed (today is {reference_today.isoformat()})."
+        )
+    return cleaned
 
 
 class ExpenseReport(BaseModel):
-    """Normalized expense report extracted from an incoming Pub/Sub or JSON event."""
+    """Normalized expense claim flowing through the approval workflow."""
 
     expense_id: str = Field(
         default_factory=lambda: f"EXP-{uuid.uuid4().hex[:8].upper()}",
-        description="Unique identifier for the expense report.",
+        description="Unique identifier for the expense claim.",
     )
-    amount: float = Field(ge=0, description="Expense amount in USD.")
-    submitter: str = Field(min_length=1, description="Employee who submitted the expense.")
-    category: str = Field(min_length=1, description="Expense category (e.g. travel, meals).")
-    description: str = Field(min_length=1, description="Business justification / description.")
+    amount: float = Field(ge=0, description="Expense amount.")
+    submitter: str = Field(
+        min_length=1, description="Verified email of the person who submitted the claim."
+    )
+    category: str = Field(
+        min_length=1, description="Expense category (e.g. travel, meals, supplies)."
+    )
+    description: str = Field(
+        min_length=1, description="Business justification / description."
+    )
     date: str = Field(min_length=1, description="Date of the expense (YYYY-MM-DD).")
-    currency: str = Field(default="USD", description="Currency code.")
+    currency: str = Field(
+        default="INR", description="Three-letter currency code (INR by default)."
+    )
+
+    @field_validator("currency")
+    @classmethod
+    def _normalize_currency(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return "INR"
+        return cleaned
 
 
 class SecurityReport(BaseModel):
-    """Audit record emitted by the security_checkpoint node."""
+    """Audit record emitted during security screening."""
 
     redacted_categories: list[str] = Field(
         default_factory=list,
-        description="PII categories scrubbed from the description (e.g. SSN, CREDIT_CARD).",
+        description="PII categories scrubbed (e.g. AADHAAR, PAN, SSN, CREDIT_CARD).",
     )
     injection_detected: bool = Field(
         default=False,
-        description="True when prompt-injection patterns were detected in the description.",
+        description="True when attack text / prompt injection was detected in any field.",
     )
     matched_injection_rules: list[str] = Field(
         default_factory=list,
         description="Names of prompt-injection rules triggered, if any.",
+    )
+    matched_injection_fields: list[str] = Field(
+        default_factory=list,
+        description="Expense fields where prompt-injection patterns were detected.",
     )
     security_event: bool = Field(
         default=False,
@@ -59,7 +117,7 @@ class SecurityReport(BaseModel):
 
 
 class RiskReview(BaseModel):
-    """Structured risk assessment produced by the LLM for high-value expenses."""
+    """Structured risk assessment produced by Gemini for claims needing manager review."""
 
     risk_level: Literal["low", "medium", "high"] = Field(
         description="Overall risk severity."
@@ -69,15 +127,15 @@ class RiskReview(BaseModel):
         description="Specific risk signals or policy concerns identified.",
     )
     summary: str = Field(
-        description="Concise explanation of the risk review for the human approver."
+        description="Concise explanation of the risk review for the human manager."
     )
     recommended_action: Literal["approve", "reject", "request_more_info"] = Field(
-        description="Advisory recommendation for the human reviewer."
+        description="Advisory recommendation for the human manager."
     )
 
 
 class ApprovalAlert(BaseModel):
-    """Alert raised for an expense awaiting human sign-off."""
+    """Alert raised for a claim awaiting manager sign-off."""
 
     alert_id: str = Field(
         default_factory=lambda: f"ALT-{uuid.uuid4().hex[:8].upper()}",
@@ -85,24 +143,31 @@ class ApprovalAlert(BaseModel):
     expense: ExpenseReport
     threshold: float
     risk_review: RiskReview | None = None
+    ai_reviewed: bool = True
+    ai_review_note: str | None = None
+    review_reason: str | None = None
     security_event: bool = False
     security_report: SecurityReport = Field(default_factory=SecurityReport)
     created_at: str
 
 
 class HumanDecision(BaseModel):
-    """Expected human response when resuming the RequestInput approval step."""
+    """Expected manager response when resuming the RequestInput approval step."""
 
     decision: Literal["approved", "rejected"] = Field(
         description="Final approval decision: 'approved' or 'rejected'."
     )
     reviewer: str = Field(
         default="human_approver",
-        description="Name or email of the person making the decision.",
+        description="Name of the signed-in manager making the decision.",
+    )
+    reviewer_email: str = Field(
+        default="",
+        description="Verified email of the signed-in manager making the decision.",
     )
     notes: str = Field(
         default="",
-        description="Optional rationale or comments from the reviewer.",
+        description="Optional rationale or comments from the manager.",
     )
 
 
@@ -112,8 +177,11 @@ class ApprovalOutcome(BaseModel):
     expense: ExpenseReport
     status: Literal["auto_approved", "approved", "rejected"]
     reviewer: str
+    reviewer_email: str = ""
     reason: str
     risk_review: RiskReview | None = None
+    ai_reviewed: bool = True
+    ai_review_note: str | None = None
     security_event: bool = False
     redacted_pii_categories: list[str] = Field(default_factory=list)
     security_report: SecurityReport | None = None
