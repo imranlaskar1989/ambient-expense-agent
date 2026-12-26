@@ -14,9 +14,10 @@
 
 """Deterministic Python function nodes for the ADK 2.0 expense workflow.
 
-All payload decoding, dollar-threshold routing, PII scrubbing, prompt-injection
-detection, alerting, HITL pausing, and outcome recording stay in Python code.
-The LLM is never asked to compare dollar amounts, choose routes, or inspect
+All payload decoding, private-number scrubbing, attack-text checks (across
+every field and every claim size), strict date validation, INR/threshold
+routing, alerting, HITL pausing, and outcome recording stay in Python code.
+The LLM is never asked to compare amounts, choose routes, or inspect
 untrusted/unscrubbed input.
 """
 
@@ -36,7 +37,7 @@ from google.adk.events.request_input import RequestInput
 from google.genai import types
 from pydantic import ValidationError
 
-from .config import DEFAULT_CONFIG, ExpenseWorkflowConfig
+from .config import DEFAULT_CONFIG, ExpenseWorkflowConfig, format_amount
 from .models import (
     ApprovalAlert,
     ApprovalOutcome,
@@ -44,8 +45,12 @@ from .models import (
     HumanDecision,
     RiskReview,
     SecurityReport,
+    validate_expense_date,
 )
-from .security import detect_prompt_injection, scrub_pii
+from .security import (
+    detect_prompt_injection_in_payload,
+    sanitize_expense_dict,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +62,7 @@ def _extract_raw_payload(node_input: Any) -> dict[str, Any]:
       1. Pub/Sub push envelope: ``{"message": {"data": "<base64 JSON>"}}``
       2. Flat wrapper with base64 JSON: ``{"data": "<base64 JSON>"}``
       3. Flat wrapper with plain JSON dict or string: ``{"data": {...}}``
-      4. Direct expense JSON object (local convenience): ``{"amount": ...}``
+      4. Direct expense JSON object: ``{"amount": ...}``
     """
     if isinstance(node_input, types.Content):
         text_parts = [p.text for p in (node_input.parts or []) if p.text]
@@ -97,7 +102,6 @@ def _extract_raw_payload(node_input: Any) -> dict[str, Any]:
         return data_field
 
     if isinstance(data_field, str):
-        # First try plain JSON string (common in local testing).
         try:
             decoded = json.loads(data_field)
             if isinstance(decoded, dict):
@@ -105,7 +109,6 @@ def _extract_raw_payload(node_input: Any) -> dict[str, Any]:
         except json.JSONDecodeError:
             pass
 
-        # Otherwise decode base64-encoded UTF-8 JSON (real Pub/Sub).
         padded = data_field.strip()
         remainder = len(padded) % 4
         if remainder:
@@ -129,81 +132,197 @@ def _extract_raw_payload(node_input: Any) -> dict[str, Any]:
 
 
 def parse_expense(ctx: Context, node_input: Any) -> Event:
-    """Node 1: Decode the incoming JSON/Pub/Sub event into a typed ExpenseReport."""
-    try:
-        payload = _extract_raw_payload(node_input)
-        expense = ExpenseReport.model_validate(payload)
-    except (ValueError, ValidationError) as exc:
-        error_info = {"status": "invalid_event", "error": str(exc)}
-        return Event(output=error_info, route="invalid")
+    """Node 1: Decode, scrub PII, scan EVERY field for attack text, and validate date.
 
+    Order of checks:
+      1. Decode JSON payload.
+      2. Scrub private numbers (Aadhaar, PAN, SSN, credit card) across every
+         string field (defense-in-depth alongside pre-workflow scrubbing).
+      3. Scan EVERY field (description, category, date, submitter, currency, ...)
+         on EVERY claim (including small claims) for attack text / prompt
+         injection. If detected, escalate straight to a manager without calling
+         Gemini.
+      4. Validate schema fields and strictly reject invalid or future dates.
+    """
+    try:
+        raw_payload = _extract_raw_payload(node_input)
+    except ValueError as exc:
+        return Event(
+            output={"status": "invalid_event", "error": str(exc)},
+            route="invalid",
+        )
+
+    cleaned_payload, redacted_categories = sanitize_expense_dict(raw_payload)
+    if redacted_categories:
+        logger.info(
+            "Scrubbed PII categories %s from expense payload.",
+            redacted_categories,
+        )
+
+    # Check EVERY string field for attack text BEFORE threshold routing and
+    # BEFORE rejecting date formatting, so attack text hidden in category,
+    # date, or a small claim is always caught and sent to a manager.
+    injection_result = detect_prompt_injection_in_payload(cleaned_payload)
+
+    model_payload = {
+        k: v for k, v in cleaned_payload.items() if not k.startswith("_")
+    }
+
+    try:
+        expense = ExpenseReport.model_validate(model_payload)
+    except ValidationError as exc:
+        return Event(
+            output={"status": "invalid_event", "error": str(exc)},
+            route="invalid",
+        )
+
+    security_report = SecurityReport(
+        redacted_categories=list(redacted_categories),
+        injection_detected=injection_result.detected,
+        matched_injection_rules=list(injection_result.matched_rules),
+        matched_injection_fields=list(injection_result.matched_fields),
+        security_event=injection_result.detected,
+    )
     expense_dict = expense.model_dump()
+    report_dict = security_report.model_dump()
+
+    if injection_result.detected:
+        logger.warning(
+            "SECURITY EVENT: Attack text detected in expense %s (fields=%s, rules=%s); "
+            "bypassing Gemini and escalating directly to manager review.",
+            expense.expense_id,
+            security_report.matched_injection_fields,
+            security_report.matched_injection_rules,
+        )
+        return Event(
+            output=expense_dict,
+            route="security_escalation",
+            state={
+                "expense": expense_dict,
+                "security_report": report_dict,
+            },
+        )
+
+    # Clean claim: enforce strict calendar date and reject future dates.
+    try:
+        validated_date = validate_expense_date(expense.date)
+    except ValueError as exc:
+        return Event(
+            output={"status": "invalid_event", "error": str(exc)},
+            route="invalid",
+        )
+
+    if validated_date != expense.date:
+        expense = expense.model_copy(update={"date": validated_date})
+        expense_dict = expense.model_dump()
+
     return Event(
         output=expense_dict,
         route="valid",
-        state={"expense": expense_dict},
+        state={
+            "expense": expense_dict,
+            "security_report": report_dict,
+        },
     )
 
 
 def handle_invalid_event(ctx: Context, node_input: dict[str, Any]) -> Iterator[Event]:
-    """Terminal error node for malformed or incomplete expense events."""
+    """Terminal error node for malformed, invalid-date, or future-date expense claims."""
     error_msg = node_input.get("error", "Unknown validation error.")
     yield Event(
         message=(
-            "Unable to process expense event. "
-            "Expected JSON with a 'data' payload (plain JSON or base64) containing "
-            "amount, submitter, category, description, and date.\n"
+            "Unable to process expense claim. "
+            "Please provide a valid amount, category, description, currency, and "
+            "a real date in YYYY-MM-DD format (not in the future).\n"
             f"Details: {error_msg}"
         )
     )
-    yield Event(output=node_input)
+    yield Event(output=node_input, state={"outcome": node_input})
 
 
 def make_threshold_router(
     config: ExpenseWorkflowConfig = DEFAULT_CONFIG,
 ) -> Callable[[Context, ExpenseReport], Event]:
-    """Creates the deterministic threshold-routing node bound to ``config``."""
+    """Creates the deterministic policy-routing node bound to ``config``."""
 
     def route_by_threshold(ctx: Context, node_input: ExpenseReport) -> Event:
-        """Node 2: Apply the dollar threshold rule in Python (no LLM involved)."""
+        """Node 2: Apply INR currency and ₹2,000 limit rules in Python (no LLM)."""
         expense_dict = node_input.model_dump()
+        currency = node_input.currency.upper()
+        default_currency = config.default_currency.upper()
+
+        # Any non-INR claim must go to a manager regardless of amount.
+        if currency != default_currency:
+            reason = (
+                f"Non-{default_currency} currency ({currency}) requires manager review "
+                "regardless of amount."
+            )
+            return Event(
+                output=expense_dict,
+                route="needs_review",
+                state={"review_reason": reason},
+            )
+
         if node_input.amount < config.auto_approve_threshold:
             return Event(output=expense_dict, route="auto_approve")
-        return Event(output=expense_dict, route="needs_review")
+
+        reason = (
+            f"Amount {format_amount(node_input.amount, currency)} meets or exceeds the "
+            f"{format_amount(config.auto_approve_threshold, default_currency)} auto-approval limit."
+        )
+        return Event(
+            output=expense_dict,
+            route="needs_review",
+            state={"review_reason": reason},
+        )
 
     return route_by_threshold
 
 
 def make_auto_approve_node(
     config: ExpenseWorkflowConfig = DEFAULT_CONFIG,
-) -> Callable[[Context, ExpenseReport], Iterator[Event]]:
-    """Creates the deterministic auto-approval node for under-threshold expenses."""
+) -> Callable[[Context, ExpenseReport, SecurityReport | None], Iterator[Event]]:
+    """Creates the deterministic auto-approval node for under-limit INR claims."""
 
-    def auto_approve(ctx: Context, node_input: ExpenseReport) -> Iterator[Event]:
-        """Fast-path terminal node: auto-approve under-threshold expenses instantly."""
+    def auto_approve(
+        ctx: Context,
+        node_input: ExpenseReport,
+        security_report: SecurityReport | None = None,
+    ) -> Iterator[Event]:
+        """Fast-path terminal node: auto-approve clean INR claims under ₹2,000 instantly."""
+        sec_report = security_report or SecurityReport()
+        formatted_amount = format_amount(node_input.amount, node_input.currency)
+        formatted_limit = format_amount(
+            config.auto_approve_threshold, config.default_currency
+        )
         outcome = ApprovalOutcome(
             expense=node_input,
             status="auto_approved",
             reviewer="system:auto_approve",
             reason=(
-                f"Amount ${node_input.amount:,.2f} is under the "
-                f"${config.auto_approve_threshold:,.2f} auto-approval threshold."
+                f"Amount {formatted_amount} is under the "
+                f"{formatted_limit} auto-approval limit."
             ),
             risk_review=None,
+            ai_reviewed=False,
+            ai_review_note=None,
+            redacted_pii_categories=list(sec_report.redacted_categories),
+            security_report=sec_report,
             alert_id=None,
             recorded_at=datetime.now(UTC).isoformat(),
         )
         outcome_dict = outcome.model_dump()
         logger.info(
-            "Auto-approved expense %s ($%.2f by %s)",
+            "Auto-approved expense %s (%s by %s, redacted_pii=%s)",
             node_input.expense_id,
-            node_input.amount,
+            formatted_amount,
             node_input.submitter,
+            outcome.redacted_pii_categories,
         )
         yield Event(
             message=(
                 f"Expense {node_input.expense_id} AUTO-APPROVED "
-                f"(${node_input.amount:,.2f} by {node_input.submitter}, "
+                f"({formatted_amount} by {node_input.submitter}, "
                 f"category: {node_input.category}). "
                 f"{outcome.reason}"
             )
@@ -213,126 +332,138 @@ def make_auto_approve_node(
     return auto_approve
 
 
-def security_checkpoint(ctx: Context, node_input: ExpenseReport) -> Event:
-    """Node 3 (Security Gate): Scrub PII and block prompt injection before the LLM.
-
-    1. Always scrubs SSNs and credit-card numbers from ``description`` first,
-       replacing ``state["expense"]`` with the scrubbed copy so neither the
-       model, nor logs, nor the human-approval payload ever sees raw PII.
-    2. Checks the scrubbed description for prompt-injection instructions:
-       - Detected -> routes ``"security_escalation"`` straight to human review
-         (skipping ``risk_reviewer`` completely) and flags a security event.
-       - Clean -> routes ``"clean"`` onward to ``risk_reviewer``.
-    """
-    scrub_result = scrub_pii(node_input.description)
-    scrubbed_expense = node_input.model_copy(
-        update={"description": scrub_result.scrubbed_text}
-    )
-    injection_result = detect_prompt_injection(scrub_result.scrubbed_text)
-
-    security_report = SecurityReport(
-        redacted_categories=list(scrub_result.redacted_categories),
-        injection_detected=injection_result.detected,
-        matched_injection_rules=list(injection_result.matched_rules),
-        security_event=injection_result.detected,
-    )
-
-    scrubbed_dict = scrubbed_expense.model_dump()
-    report_dict = security_report.model_dump()
-
-    if security_report.redacted_categories:
-        logger.info(
-            "Scrubbed PII categories %s from expense %s before downstream processing.",
-            security_report.redacted_categories,
-            scrubbed_expense.expense_id,
-        )
-
-    if injection_result.detected:
-        logger.warning(
-            "SECURITY EVENT: Prompt injection detected in expense %s (rules=%s); "
-            "bypassing LLM reviewer and escalating directly to human approval.",
-            scrubbed_expense.expense_id,
-            security_report.matched_injection_rules,
-        )
-        return Event(
-            output=scrubbed_dict,
-            route="security_escalation",
-            state={
-                "expense": scrubbed_dict,
-                "security_report": report_dict,
-            },
-        )
-
-    return Event(
-        output=scrubbed_dict,
-        route="clean",
-        state={
-            "expense": scrubbed_dict,
-            "security_report": report_dict,
-        },
-    )
-
-
 def make_raise_alert_node(
     config: ExpenseWorkflowConfig = DEFAULT_CONFIG,
-) -> Callable[[Context, RiskReview, ExpenseReport, SecurityReport], Iterator[Event]]:
-    """Creates the alert node that packages the LLM's risk review for human sign-off."""
+) -> Callable[
+    [Context, Any, ExpenseReport, SecurityReport | None, str | None],
+    Iterator[Event],
+]:
+    """Creates the alert node that packages AI risk review (or fallback) for manager sign-off."""
 
     def raise_alert(
         ctx: Context,
-        node_input: RiskReview,
+        node_input: Any,
         expense: ExpenseReport,
         security_report: SecurityReport | None = None,
+        review_reason: str | None = None,
     ) -> Iterator[Event]:
-        """Node 5a: Raise a structured alert after the LLM finishes risk review."""
+        """Node 4a: Raise a structured alert after AI risk review (or Gemini failure fallback)."""
         sec_report = security_report or SecurityReport()
+
+        ai_reviewed = True
+        ai_review_note: str | None = None
+        risk_review: RiskReview | None = None
+
+        if isinstance(node_input, RiskReview):
+            risk_review = node_input
+        elif isinstance(node_input, dict):
+            if "ai_reviewed" in node_input:
+                ai_reviewed = bool(node_input["ai_reviewed"])
+                ai_review_note = node_input.get("ai_review_note")
+                raw_rr = node_input.get("risk_review")
+                if isinstance(raw_rr, RiskReview):
+                    risk_review = raw_rr
+                elif isinstance(raw_rr, dict):
+                    risk_review = RiskReview.model_validate(raw_rr)
+            elif "risk_level" in node_input:
+                risk_review = RiskReview.model_validate(node_input)
+            else:
+                ai_reviewed = False
+                ai_review_note = "not reviewed by AI"
+        else:
+            ai_reviewed = False
+            ai_review_note = "not reviewed by AI"
+
+        if not ai_reviewed and not ai_review_note:
+            ai_review_note = "not reviewed by AI"
+
+        formatted_amount = format_amount(expense.amount, expense.currency)
+        formatted_limit = format_amount(
+            config.auto_approve_threshold, config.default_currency
+        )
+        reason_line = (
+            review_reason
+            or f"Amount {formatted_amount} requires manager review (limit: {formatted_limit})."
+        )
+
         alert = ApprovalAlert(
             expense=expense,
             threshold=config.auto_approve_threshold,
-            risk_review=node_input,
+            risk_review=risk_review,
+            ai_reviewed=ai_reviewed,
+            ai_review_note=ai_review_note,
+            review_reason=reason_line,
             security_event=False,
             security_report=sec_report,
             created_at=datetime.now(UTC).isoformat(),
         )
         alert_dict = alert.model_dump()
-        factors_text = (
-            "; ".join(node_input.risk_factors)
-            if node_input.risk_factors
-            else "None flagged"
-        )
+
         redacted_line = (
             f"\nRedacted PII categories: {', '.join(sec_report.redacted_categories)}"
             if sec_report.redacted_categories
             else ""
         )
-        logger.warning(
-            "EXPENSE ALERT %s: %s ($%.2f by %s) | risk=%s | redacted_pii=%s | factors=%s",
-            alert.alert_id,
-            expense.expense_id,
-            expense.amount,
-            expense.submitter,
-            node_input.risk_level,
-            sec_report.redacted_categories,
-            factors_text,
-        )
-        yield Event(
-            message=(
-                f"[ALERT {alert.alert_id}] High-value expense {expense.expense_id} "
-                f"(${expense.amount:,.2f} >= ${config.auto_approve_threshold:,.2f}) "
-                f"submitted by {expense.submitter} ({expense.category}, {expense.date}).\n"
-                f"Description: {expense.description}\n"
-                f"Risk level: {node_input.risk_level.upper()} | "
-                f"Recommended: {node_input.recommended_action}\n"
-                f"Risk factors: {factors_text}\n"
-                f"Summary: {node_input.summary}"
-                f"{redacted_line}"
+
+        if ai_reviewed and risk_review is not None:
+            factors_text = (
+                "; ".join(risk_review.risk_factors)
+                if risk_review.risk_factors
+                else "None flagged"
             )
-        )
+            logger.warning(
+                "EXPENSE ALERT %s: %s (%s by %s) | risk=%s | redacted_pii=%s | factors=%s",
+                alert.alert_id,
+                expense.expense_id,
+                formatted_amount,
+                expense.submitter,
+                risk_review.risk_level,
+                sec_report.redacted_categories,
+                factors_text,
+            )
+            yield Event(
+                message=(
+                    f"[ALERT {alert.alert_id}] Expense {expense.expense_id} "
+                    f"({formatted_amount}) submitted by {expense.submitter} "
+                    f"({expense.category}, {expense.date}).\n"
+                    f"Reason: {reason_line}\n"
+                    f"Description: {expense.description}\n"
+                    f"Risk level: {risk_review.risk_level.upper()} | "
+                    f"Recommended: {risk_review.recommended_action}\n"
+                    f"Risk factors: {factors_text}\n"
+                    f"Summary: {risk_review.summary}"
+                    f"{redacted_line}"
+                )
+            )
+        else:
+            logger.warning(
+                "EXPENSE ALERT %s [NOT REVIEWED BY AI]: %s (%s by %s) | redacted_pii=%s",
+                alert.alert_id,
+                expense.expense_id,
+                formatted_amount,
+                expense.submitter,
+                sec_report.redacted_categories,
+            )
+            yield Event(
+                message=(
+                    f"[ALERT {alert.alert_id} | NOT REVIEWED BY AI] Expense {expense.expense_id} "
+                    f"({formatted_amount}) submitted by {expense.submitter} "
+                    f"({expense.category}, {expense.date}).\n"
+                    f"Reason: {reason_line}\n"
+                    f"AI Status: {ai_review_note or 'not reviewed by AI'} "
+                    "(Gemini could not review this claim; please inspect manually).\n"
+                    f"Description: {expense.description}"
+                    f"{redacted_line}"
+                )
+            )
+
         yield Event(
             output=alert_dict,
             state={
                 "alert": alert_dict,
-                "risk_review": node_input.model_dump(),
+                "risk_review": risk_review.model_dump() if risk_review else None,
+                "ai_reviewed": ai_reviewed,
+                "ai_review_note": ai_review_note,
             },
         )
 
@@ -342,46 +473,57 @@ def make_raise_alert_node(
 def make_raise_security_alert_node(
     config: ExpenseWorkflowConfig = DEFAULT_CONFIG,
 ) -> Callable[[Context, ExpenseReport, SecurityReport], Iterator[Event]]:
-    """Creates the security-escalation alert node when prompt injection is blocked."""
+    """Creates the security-escalation alert node when attack text is blocked."""
 
     def raise_security_alert(
         ctx: Context,
         node_input: ExpenseReport,
         security_report: SecurityReport,
     ) -> Iterator[Event]:
-        """Node 5b: Flag prompt injection as a security event without invoking the LLM."""
+        """Node 4b: Flag attack text as a security event without invoking Gemini."""
+        fields_text = ", ".join(security_report.matched_injection_fields) or "unknown"
+        rules_text = ", ".join(security_report.matched_injection_rules) or "unknown"
+        formatted_amount = format_amount(node_input.amount, node_input.currency)
+
         alert = ApprovalAlert(
             expense=node_input,
             threshold=config.auto_approve_threshold,
             risk_review=None,
+            ai_reviewed=False,
+            ai_review_note="not reviewed by AI",
+            review_reason=(
+                f"Security alert: suspicious instructions detected in field(s): {fields_text}."
+            ),
             security_event=True,
             security_report=security_report,
             created_at=datetime.now(UTC).isoformat(),
         )
         alert_dict = alert.model_dump()
-        rules_text = ", ".join(security_report.matched_injection_rules) or "unknown"
         redacted_line = (
             f"\nRedacted PII categories: {', '.join(security_report.redacted_categories)}"
             if security_report.redacted_categories
             else ""
         )
         logger.warning(
-            "SECURITY ALERT %s: Prompt injection blocked for %s ($%.2f by %s) | "
-            "rules=%s | redacted_pii=%s",
+            "SECURITY ALERT %s: Attack text blocked for %s (%s by %s) | "
+            "fields=%s | rules=%s | redacted_pii=%s",
             alert.alert_id,
             node_input.expense_id,
-            node_input.amount,
+            formatted_amount,
             node_input.submitter,
+            security_report.matched_injection_fields,
             security_report.matched_injection_rules,
             security_report.redacted_categories,
         )
         yield Event(
             message=(
-                f"[SECURITY EVENT | ALERT {alert.alert_id}] Suspected prompt injection "
+                f"[SECURITY EVENT | ALERT {alert.alert_id}] Suspected attack text "
                 f"detected in expense {node_input.expense_id} "
-                f"(${node_input.amount:,.2f} by {node_input.submitter}, "
+                f"({formatted_amount} by {node_input.submitter}, "
                 f"{node_input.category}, {node_input.date}).\n"
-                "LLM risk review was BYPASSED; escalating directly to human review.\n"
+                "Gemini AI review was BYPASSED (not reviewed by AI); "
+                "escalating directly to manager review.\n"
+                f"Flagged fields: {fields_text}\n"
                 f"Triggered rules: {rules_text}\n"
                 f"Sanitized description: {node_input.description}"
                 f"{redacted_line}"
@@ -395,20 +537,21 @@ def make_raise_security_alert_node(
 def request_human_approval(
     ctx: Context, node_input: ApprovalAlert
 ) -> Iterator[RequestInput]:
-    """Node 6 (HITL): Pause the workflow via RequestInput until a human decides.
-
-    Receives the already-scrubbed ``ApprovalAlert`` from either ``raise_alert``
-    (normal high-value path) or ``raise_security_alert`` (prompt-injection
-    escalation path). Because function nodes default to ``rerun_on_resume=False``,
-    the human's reply becomes this node's output and flows straight into
-    ``record_decision``.
-    """
+    """Node 5 (HITL): Pause the workflow via RequestInput until a manager decides."""
     expense = node_input.expense
+    formatted_amount = format_amount(expense.amount, expense.currency)
+
     if node_input.security_event:
         header = (
-            f"[SECURITY EVENT] Manual review required for expense {expense.expense_id} "
-            f"(${expense.amount:,.2f} by {expense.submitter}). "
-            "Prompt injection detected — LLM reviewer was bypassed."
+            f"[SECURITY EVENT] Manager review required for expense {expense.expense_id} "
+            f"({formatted_amount} by {expense.submitter}). "
+            "Suspicious attack text detected — not reviewed by AI."
+        )
+    elif not node_input.ai_reviewed:
+        header = (
+            f"[NOT REVIEWED BY AI] Manager review required for expense {expense.expense_id} "
+            f"({formatted_amount} by {expense.submitter}). "
+            "AI review was unavailable — not reviewed by AI."
         )
     else:
         risk_label = (
@@ -417,15 +560,15 @@ def request_human_approval(
             else "UNSCORED"
         )
         header = (
-            f"Approval required for expense {expense.expense_id} "
-            f"(${expense.amount:,.2f} by {expense.submitter}, risk: {risk_label})."
+            f"Manager approval required for expense {expense.expense_id} "
+            f"({formatted_amount} by {expense.submitter}, risk: {risk_label})."
         )
 
     yield RequestInput(
         interrupt_id=f"expense_approval:{expense.expense_id}",
         message=(
             f"{header} Respond with decision='approved' or decision='rejected' "
-            "(plus optional reviewer and notes)."
+            "(plus reviewer, reviewer_email, and optional notes)."
         ),
         payload=node_input.model_dump(),
         response_schema=HumanDecision,
@@ -433,7 +576,7 @@ def request_human_approval(
 
 
 def _normalize_human_decision(raw_reply: Any) -> HumanDecision:
-    """Normalizes structured or shorthand human resume replies into HumanDecision."""
+    """Normalizes structured manager resume replies into HumanDecision."""
     if isinstance(raw_reply, HumanDecision):
         return raw_reply
 
@@ -442,18 +585,20 @@ def _normalize_human_decision(raw_reply: Any) -> HumanDecision:
             raw_val = str(raw_reply["decision"]).strip().lower()
             normalized = (
                 "approved"
-                if raw_val in {"approve", "approved", "yes", "true"}
+                if raw_val in {"approve", "approved"}
                 else "rejected"
             )
             return HumanDecision(
                 decision=normalized,
                 reviewer=str(raw_reply.get("reviewer") or "human_approver"),
+                reviewer_email=str(raw_reply.get("reviewer_email") or ""),
                 notes=str(raw_reply.get("notes") or ""),
             )
         if "approved" in raw_reply:
             return HumanDecision(
                 decision="approved" if bool(raw_reply["approved"]) else "rejected",
                 reviewer=str(raw_reply.get("reviewer") or "human_approver"),
+                reviewer_email=str(raw_reply.get("reviewer_email") or ""),
                 notes=str(raw_reply.get("notes") or ""),
             )
 
@@ -471,25 +616,47 @@ def record_decision(
     expense: ExpenseReport,
     alert: ApprovalAlert,
 ) -> Iterator[Event]:
-    """Node 7: Persist and emit the final human approval/rejection outcome."""
+    """Node 6: Persist and emit the final manager approval/rejection outcome."""
     human_decision = _normalize_human_decision(node_input)
+
+    # Defense-in-depth: check self-approval strictly by email, never by name.
+    if (
+        human_decision.decision == "approved"
+        and human_decision.reviewer_email.strip()
+        and human_decision.reviewer_email.strip().lower()
+        == expense.submitter.strip().lower()
+    ):
+        raise PermissionError(
+            "Self-approval is not allowed: reviewer email matches submitter email."
+        )
+
     if human_decision.notes.strip():
         reason = human_decision.notes.strip()
     elif alert.security_event:
         reason = (
-            f"Human reviewer {human_decision.decision} following security escalation "
-            f"(rules: {', '.join(alert.security_report.matched_injection_rules)})."
+            f"Manager {human_decision.decision} following security escalation "
+            f"(fields: {', '.join(alert.security_report.matched_injection_fields) or 'unknown'}; "
+            f"rules: {', '.join(alert.security_report.matched_injection_rules)})."
+        )
+    elif not alert.ai_reviewed:
+        reason = (
+            f"Manager {human_decision.decision} manually "
+            f"({alert.ai_review_note or 'not reviewed by AI'})."
         )
     else:
         risk_label = alert.risk_review.risk_level if alert.risk_review else "unscored"
-        reason = f"Human reviewer {human_decision.decision} after {risk_label} risk review."
+        reason = f"Manager {human_decision.decision} after {risk_label} risk review."
 
+    formatted_amount = format_amount(expense.amount, expense.currency)
     outcome = ApprovalOutcome(
         expense=expense,
         status=human_decision.decision,
         reviewer=human_decision.reviewer,
+        reviewer_email=human_decision.reviewer_email,
         reason=reason,
         risk_review=alert.risk_review,
+        ai_reviewed=alert.ai_reviewed,
+        ai_review_note=alert.ai_review_note,
         security_event=alert.security_event,
         redacted_pii_categories=list(alert.security_report.redacted_categories),
         security_report=alert.security_report,
@@ -498,18 +665,25 @@ def record_decision(
     )
     outcome_dict = outcome.model_dump()
     logger.info(
-        "Recorded human decision for %s: %s by %s (security_event=%s, redacted_pii=%s)",
+        "Recorded manager decision for %s: %s by %s (ai_reviewed=%s, security_event=%s, redacted_pii=%s)",
         expense.expense_id,
         outcome.status,
         outcome.reviewer,
+        outcome.ai_reviewed,
         outcome.security_event,
         outcome.redacted_pii_categories,
     )
-    security_tag = " [SECURITY EVENT]" if outcome.security_event else ""
+    tags: list[str] = []
+    if outcome.security_event:
+        tags.append("[SECURITY EVENT]")
+    if not outcome.ai_reviewed:
+        tags.append("[NOT REVIEWED BY AI]")
+    tag_prefix = f" {' '.join(tags)}" if tags else ""
+
     yield Event(
         message=(
-            f"Expense {expense.expense_id} {outcome.status.upper()}{security_tag} "
-            f"by {outcome.reviewer} (${expense.amount:,.2f}). "
+            f"Expense {expense.expense_id} {outcome.status.upper()}{tag_prefix} "
+            f"by {outcome.reviewer} ({formatted_amount}). "
             f"Reason: {outcome.reason}"
         )
     )

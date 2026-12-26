@@ -19,14 +19,25 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-# Default model used solely for risk evaluation on high-value expenses.
+# Default model used solely for risk evaluation on claims requiring manager review.
 MODEL: str = os.getenv("EXPENSE_AGENT_MODEL", "gemini-3.1-flash-lite")
 
-# Dollar threshold enforced in deterministic Python code (not by the LLM).
-# Expenses strictly under this amount are auto-approved with zero LLM calls.
+# Primary currency for expense claims. Non-INR claims always go to a manager.
+DEFAULT_CURRENCY: str = "INR"
+
+# Auto-approval limit in INR enforced in deterministic Python code (not by the LLM).
+# Clean INR claims strictly under this amount are auto-approved with zero LLM calls.
 AUTO_APPROVE_THRESHOLD: float = float(
-    os.getenv("AUTO_APPROVE_THRESHOLD", "100.0")
+    os.getenv("AUTO_APPROVE_THRESHOLD", "2000.0")
 )
+
+
+def format_amount(amount: float, currency: str = DEFAULT_CURRENCY) -> str:
+    """Formats a monetary amount with ₹ for INR or ISO code for other currencies."""
+    code = (currency or DEFAULT_CURRENCY).strip().upper()
+    if code == "INR":
+        return f"₹{amount:,.2f}"
+    return f"{code} {amount:,.2f}"
 
 
 @dataclass(frozen=True)
@@ -35,6 +46,7 @@ class ExpenseWorkflowConfig:
 
     model: str = MODEL
     auto_approve_threshold: float = AUTO_APPROVE_THRESHOLD
+    default_currency: str = DEFAULT_CURRENCY
 
 
 DEFAULT_CONFIG = ExpenseWorkflowConfig()

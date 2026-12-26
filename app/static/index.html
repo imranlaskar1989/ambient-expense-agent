@@ -1,0 +1,1876 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Expense Approval Console · INR Workspace</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg-canvas: #060916;
+      --bg-card: rgba(15, 23, 42, 0.64);
+      --bg-card-hover: rgba(20, 31, 56, 0.78);
+      --bg-elevated: rgba(10, 16, 32, 0.92);
+      --border-subtle: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent-indigo: #6366f1;
+      --accent-cyan: #22d3ee;
+      --accent-emerald: #10b981;
+      --accent-amber: #f59e0b;
+      --accent-rose: #f43f5e;
+      --radius-lg: 20px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
+      --shadow-glass: 0 24px 60px -18px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      --transition: 240ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      min-height: 100%;
+      background-color: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    .ambient-bg {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      overflow: hidden;
+    }
+
+    .ambient-bg::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image:
+        radial-gradient(64rem 40rem at 12% -8%, rgba(99, 102, 241, 0.24), transparent 62%),
+        radial-gradient(52rem 36rem at 88% 6%, rgba(34, 211, 238, 0.16), transparent 60%),
+        radial-gradient(48rem 32rem at 52% 108%, rgba(139, 92, 246, 0.18), transparent 65%);
+    }
+
+    .ambient-bg::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image: radial-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+      background-size: 28px 28px;
+      mask-image: radial-gradient(ellipse 85% 70% at 50% 25%, #000 35%, transparent 100%);
+      -webkit-mask-image: radial-gradient(ellipse 85% 70% at 50% 25%, #000 35%, transparent 100%);
+    }
+
+    .hidden { display: none !important; }
+
+    .shell {
+      position: relative;
+      z-index: 1;
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 32px 24px 80px;
+    }
+
+    /* Login View */
+    .login-stage {
+      min-height: calc(100vh - 110px);
+      display: grid;
+      place-items: center;
+      padding: 20px 0;
+    }
+
+    .login-card {
+      width: min(480px, 100%);
+      padding: 38px 34px;
+      border-radius: 24px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong);
+      backdrop-filter: blur(26px);
+      box-shadow: var(--shadow-glass);
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+      text-align: center;
+    }
+
+    .login-icon {
+      width: 62px;
+      height: 62px;
+      margin: 0 auto;
+      border-radius: 18px;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(135deg, rgba(99, 102, 241, 0.35), rgba(34, 211, 238, 0.24));
+      border: 1px solid rgba(165, 180, 252, 0.35);
+      box-shadow: 0 14px 36px rgba(99, 102, 241, 0.28);
+    }
+
+    .login-card h1 {
+      font-family: "Outfit", sans-serif;
+      font-size: 1.85rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+
+    .login-subtitle {
+      color: var(--text-secondary);
+      font-size: 0.94rem;
+      line-height: 1.55;
+    }
+
+    .policy-list {
+      text-align: left;
+      padding: 16px 18px;
+      border-radius: var(--radius-md);
+      background: rgba(5, 8, 20, 0.56);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 0.84rem;
+      color: #cbd5e1;
+    }
+
+    .policy-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      line-height: 1.45;
+    }
+
+    .policy-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      margin-top: 6px;
+      flex-shrink: 0;
+      background: var(--accent-cyan);
+    }
+
+    .google-signin-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 0 4px;
+    }
+
+    .btn-google-fallback {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      width: 100%;
+      padding: 13px 20px;
+      border-radius: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: #ffffff;
+      color: #0f172a;
+      font-family: "Inter", sans-serif;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform var(--transition), box-shadow var(--transition);
+      box-shadow: 0 10px 24px -8px rgba(0, 0, 0, 0.5);
+    }
+
+    .btn-google-fallback:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 14px 30px -8px rgba(99, 102, 241, 0.4);
+    }
+
+    .setup-hint {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      margin-bottom: 26px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .brand-icon {
+      width: 46px;
+      height: 46px;
+      border-radius: 14px;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(135deg, rgba(99, 102, 241, 0.34), rgba(34, 211, 238, 0.22));
+      border: 1px solid rgba(165, 180, 252, 0.3);
+    }
+
+    .brand h1 {
+      font-family: "Outfit", sans-serif;
+      font-size: 1.55rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+
+    .brand p {
+      color: var(--text-secondary);
+      font-size: 0.86rem;
+      margin-top: 2px;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .user-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid var(--border-subtle);
+      font-size: 0.82rem;
+    }
+
+    .user-chip strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .user-chip span.email {
+      color: var(--text-secondary);
+      font-size: 0.78rem;
+    }
+
+    .role-badge {
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    .role-badge.manager {
+      background: rgba(99, 102, 241, 0.2);
+      color: #c7d2fe;
+      border: 1px solid rgba(129, 140, 248, 0.4);
+    }
+
+    .role-badge.employee {
+      background: rgba(34, 211, 238, 0.16);
+      color: #a5f3fc;
+      border: 1px solid rgba(34, 211, 238, 0.35);
+    }
+
+    .btn-glass {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 15px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      font-family: "Inter", sans-serif;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all var(--transition);
+    }
+
+    .btn-glass:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.12);
+      border-color: var(--border-strong);
+    }
+
+    .btn-glass.active {
+      background: rgba(99, 102, 241, 0.25);
+      border-color: rgba(129, 140, 248, 0.55);
+      color: #e0e7ff;
+    }
+
+    .nav-tabs {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 24px;
+      flex-wrap: wrap;
+    }
+
+    /* Banners */
+    .banner {
+      display: none;
+      align-items: flex-start;
+      gap: 12px;
+      padding: 14px 18px;
+      border-radius: var(--radius-md);
+      margin-bottom: 20px;
+      font-size: 0.88rem;
+      line-height: 1.5;
+    }
+
+    .banner.visible { display: flex; }
+
+    .banner.error {
+      background: rgba(244, 63, 94, 0.14);
+      border: 1px solid rgba(244, 63, 94, 0.38);
+      color: #fecdd3;
+    }
+
+    .banner.success {
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.38);
+      color: #a7f3d0;
+    }
+
+    .banner.warning {
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.4);
+      color: #fde68a;
+    }
+
+    /* Employee Form Layout */
+    .employee-layout {
+      display: grid;
+      grid-template-columns: minmax(340px, 1.05fr) minmax(320px, 0.95fr);
+      gap: 24px;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .employee-layout { grid-template-columns: 1fr; }
+    }
+
+    .glass-panel {
+      padding: 26px;
+      border-radius: var(--radius-lg);
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      backdrop-filter: blur(22px);
+      box-shadow: var(--shadow-glass);
+    }
+
+    .panel-title {
+      font-family: "Outfit", sans-serif;
+      font-size: 1.25rem;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+
+    .panel-sub {
+      color: var(--text-secondary);
+      font-size: 0.85rem;
+      margin-bottom: 20px;
+      line-height: 1.5;
+    }
+
+    .form-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .form-row {
+      display: grid;
+      grid-template-columns: 1.3fr 0.7fr;
+      gap: 14px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .field label {
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-secondary);
+    }
+
+    .field input,
+    .field select,
+    .field textarea {
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(5, 8, 20, 0.65);
+      color: var(--text-primary);
+      font-family: "Inter", sans-serif;
+      font-size: 0.92rem;
+      outline: none;
+      transition: border-color 180ms ease;
+    }
+
+    .field input:focus,
+    .field select:focus,
+    .field textarea:focus {
+      border-color: rgba(99, 102, 241, 0.7);
+    }
+
+    .field input[type="date"] {
+      color-scheme: dark;
+      cursor: pointer;
+    }
+
+    .field input[type="date"]::-webkit-calendar-picker-indicator {
+      filter: invert(0.92) brightness(1.2);
+      opacity: 0.92;
+      cursor: pointer;
+      padding: 2px;
+      border-radius: 4px;
+    }
+
+    .field input[type="date"]::-webkit-calendar-picker-indicator:hover {
+      opacity: 1;
+      background: rgba(255, 255, 255, 0.12);
+    }
+
+    .field textarea {
+      min-height: 92px;
+      resize: vertical;
+    }
+
+    .field-hint {
+      font-size: 0.76rem;
+      color: var(--text-muted);
+      line-height: 1.4;
+    }
+
+    .locked-submitter {
+      padding: 10px 13px;
+      border-radius: var(--radius-sm);
+      background: rgba(99, 102, 241, 0.1);
+      border: 1px solid rgba(129, 140, 248, 0.25);
+      font-size: 0.84rem;
+      color: #c7d2fe;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      padding: 13px 18px;
+      border-radius: 12px;
+      border: 1px solid rgba(165, 180, 252, 0.4);
+      background: linear-gradient(135deg, #6366f1, #4f46e5);
+      color: #ffffff;
+      font-family: "Outfit", sans-serif;
+      font-size: 0.98rem;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 12px 26px -8px rgba(99, 102, 241, 0.6);
+      transition: all var(--transition);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      transform: translateY(-1px);
+      filter: brightness(1.08);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    /* Claims list (Employee history & Recent decisions) */
+    .claims-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .claim-row {
+      padding: 14px 16px;
+      border-radius: var(--radius-md);
+      background: rgba(5, 8, 20, 0.55);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .claim-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .claim-amount {
+      font-family: "Outfit", sans-serif;
+      font-size: 1.15rem;
+      font-weight: 700;
+    }
+
+    .claim-meta {
+      font-size: 0.8rem;
+      color: var(--text-secondary);
+    }
+
+    .claim-desc {
+      font-size: 0.85rem;
+      color: #cbd5e1;
+      line-height: 1.45;
+    }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+
+    @media (max-width: 780px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+    }
+
+    .kpi-card {
+      padding: 20px 22px;
+      border-radius: var(--radius-lg);
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      backdrop-filter: blur(18px);
+    }
+
+    .kpi-label {
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--text-secondary);
+    }
+
+    .kpi-value {
+      font-family: "Outfit", sans-serif;
+      font-size: 1.95rem;
+      font-weight: 700;
+      margin: 6px 0 4px;
+    }
+
+    .kpi-sub {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+
+    /* Pending Cards Grid */
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+      gap: 12px;
+    }
+
+    .section-header h2 {
+      font-family: "Outfit", sans-serif;
+      font-size: 1.25rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .count-chip {
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      background: rgba(99, 102, 241, 0.22);
+      color: #c7d2fe;
+      border: 1px solid rgba(129, 140, 248, 0.35);
+    }
+
+    .cards-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+      gap: 20px;
+      margin-bottom: 34px;
+    }
+
+    .expense-card {
+      padding: 22px;
+      border-radius: var(--radius-lg);
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      backdrop-filter: blur(22px);
+      box-shadow: var(--shadow-glass);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      transition: transform var(--transition), border-color var(--transition);
+    }
+
+    .expense-card:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-2px);
+    }
+
+    .card-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .card-amount {
+      font-family: "Outfit", sans-serif;
+      font-size: 1.65rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .card-id {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      margin-top: 2px;
+    }
+
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      justify-content: flex-end;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .pill-green {
+      background: rgba(16, 185, 129, 0.16);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+
+    .pill-amber {
+      background: rgba(245, 158, 11, 0.18);
+      color: #fcd34d;
+      border: 1px solid rgba(245, 158, 11, 0.42);
+    }
+
+    .pill-red {
+      background: rgba(244, 63, 94, 0.18);
+      color: #fda4af;
+      border: 1px solid rgba(244, 63, 94, 0.42);
+    }
+
+    .pill-cyan {
+      background: rgba(34, 211, 238, 0.16);
+      color: #67e8f9;
+      border: 1px solid rgba(34, 211, 238, 0.35);
+    }
+
+    .pill-indigo {
+      background: rgba(99, 102, 241, 0.18);
+      color: #c7d2fe;
+      border: 1px solid rgba(129, 140, 248, 0.38);
+    }
+
+    .card-meta-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      font-size: 0.82rem;
+      color: var(--text-secondary);
+    }
+
+    .card-meta-grid strong {
+      color: var(--text-primary);
+      display: block;
+      font-size: 0.84rem;
+      margin-top: 2px;
+      word-break: break-word;
+    }
+
+    .description-box {
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      background: rgba(5, 8, 20, 0.48);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      font-size: 0.86rem;
+      line-height: 1.5;
+      color: #e2e8f0;
+    }
+
+    .risk-box {
+      padding: 13px 15px;
+      border-radius: var(--radius-md);
+      background: rgba(5, 8, 20, 0.58);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .risk-box.security {
+      background: rgba(244, 63, 94, 0.1);
+      border-color: rgba(244, 63, 94, 0.35);
+    }
+
+    .risk-box.no-ai {
+      background: rgba(245, 158, 11, 0.1);
+      border-color: rgba(245, 158, 11, 0.38);
+    }
+
+    .risk-box-title {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--text-secondary);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .risk-box.security .risk-box-title { color: #fda4af; }
+    .risk-box.no-ai .risk-box-title { color: #fcd34d; }
+
+    .risk-summary {
+      font-size: 0.83rem;
+      line-height: 1.5;
+      color: #cbd5e1;
+    }
+
+    .risk-factors {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .risk-factors li {
+      font-size: 0.79rem;
+      color: var(--text-secondary);
+      padding-left: 13px;
+      position: relative;
+    }
+
+    .risk-factors li::before {
+      content: "•";
+      position: absolute;
+      left: 0;
+      color: var(--accent-amber);
+    }
+
+    .own-claim-lock {
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      background: rgba(99, 102, 241, 0.12);
+      border: 1px dashed rgba(129, 140, 248, 0.45);
+      color: #c7d2fe;
+      font-size: 0.82rem;
+      text-align: center;
+      margin-top: auto;
+    }
+
+    .notes-input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: rgba(5, 8, 20, 0.55);
+      color: var(--text-primary);
+      font-family: "Inter", sans-serif;
+      font-size: 0.83rem;
+      outline: none;
+    }
+
+    .notes-input:focus { border-color: rgba(99, 102, 241, 0.6); }
+
+    .card-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: auto;
+    }
+
+    .btn-action {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 11px 14px;
+      border-radius: 12px;
+      font-family: "Outfit", sans-serif;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: all var(--transition);
+    }
+
+    .btn-approve {
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.92), rgba(5, 150, 105, 0.92));
+      border-color: rgba(110, 231, 183, 0.35);
+      color: #ecfdf5;
+    }
+
+    .btn-approve:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
+
+    .btn-reject {
+      background: rgba(244, 63, 94, 0.16);
+      border-color: rgba(244, 63, 94, 0.4);
+      color: #fda4af;
+    }
+
+    .btn-reject:hover:not(:disabled) {
+      background: linear-gradient(135deg, rgba(244, 63, 94, 0.9), rgba(225, 29, 72, 0.92));
+      color: #fff1f2;
+      transform: translateY(-1px);
+    }
+
+    .btn-action:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .state-card {
+      grid-column: 1 / -1;
+      text-align: center;
+      padding: 46px 24px;
+      border-radius: var(--radius-lg);
+      background: var(--bg-card);
+      border: 1px dashed rgba(255, 255, 255, 0.15);
+    }
+
+    .state-card h3 {
+      font-family: "Outfit", sans-serif;
+      font-size: 1.15rem;
+      margin-bottom: 6px;
+    }
+
+    .state-card p {
+      color: var(--text-secondary);
+      font-size: 0.88rem;
+      max-width: 440px;
+      margin: 0 auto;
+    }
+
+    /* Slide-out Review Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      background: rgba(3, 6, 18, 0.68);
+      backdrop-filter: blur(8px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 250ms ease;
+    }
+
+    .modal-backdrop.open { opacity: 1; pointer-events: auto; }
+
+    .slide-modal {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 50;
+      width: min(480px, 100vw);
+      background: linear-gradient(180deg, rgba(13, 20, 38, 0.97), rgba(7, 11, 24, 0.99));
+      border-left: 1px solid rgba(255, 255, 255, 0.14);
+      transform: translateX(100%);
+      transition: transform 320ms cubic-bezier(0.16, 1, 0.3, 1);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .slide-modal.open { transform: translateX(0); }
+
+    .modal-header {
+      padding: 22px 24px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .modal-header h3 {
+      font-family: "Outfit", sans-serif;
+      font-size: 1.2rem;
+    }
+
+    .btn-close {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      border: 1px solid var(--border-subtle);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text-secondary);
+      font-size: 1.2rem;
+      cursor: pointer;
+    }
+
+    .modal-body {
+      padding: 22px 24px 30px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .decision-banner {
+      padding: 15px 17px;
+      border-radius: var(--radius-md);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .decision-banner.approved {
+      background: rgba(16, 185, 129, 0.15);
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      color: #a7f3d0;
+    }
+
+    .decision-banner.rejected {
+      background: rgba(244, 63, 94, 0.15);
+      border: 1px solid rgba(244, 63, 94, 0.4);
+      color: #fecdd3;
+    }
+
+    .review-panel {
+      padding: 16px;
+      border-radius: var(--radius-md);
+      background: rgba(5, 8, 20, 0.65);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .review-panel-label {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent-cyan);
+      margin-bottom: 8px;
+    }
+
+    .review-text {
+      font-size: 0.88rem;
+      line-height: 1.6;
+      color: #f1f5f9;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
+  <main class="shell">
+    <!-- ==================== 1. LOGIN VIEW ==================== -->
+    <section id="loginView" class="login-stage">
+      <div class="login-card">
+        <div class="login-icon" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#c7d2fe" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Expense Approval App</h1>
+          <p class="login-subtitle">
+            Sign in with your invited Google account to submit claims or review pending expenses.
+          </p>
+        </div>
+
+        <div id="loginError" class="banner error" role="alert"></div>
+
+        <div class="policy-list">
+          <div class="policy-item">
+            <span class="policy-dot"></span>
+            <span><strong>Invite-only access:</strong> Only invited managers and employees can sign in.</span>
+          </div>
+          <div class="policy-item">
+            <span class="policy-dot"></span>
+            <span><strong>Rupee policy:</strong> Clean INR claims under <strong id="loginLimitLabel">₹2,000</strong> are approved automatically. Foreign-currency claims always go to a manager.</span>
+          </div>
+          <div class="policy-item">
+            <span class="policy-dot"></span>
+            <span><strong>Privacy &amp; safety:</strong> Aadhaar, PAN, SSN, and card numbers are removed before saving. Nobody can approve their own claim.</span>
+          </div>
+        </div>
+
+        <div class="google-signin-box">
+          <div id="googleBtnContainer"></div>
+          <button id="googleFallbackBtn" class="btn-google-fallback hidden" type="button" onclick="showGoogleConfigHelp()">
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/>
+              <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24z"/>
+              <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 0 0 0 10.76l3.98-3.09z"/>
+              <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/>
+            </svg>
+            <span>Sign in with Google</span>
+          </button>
+          <p id="googleSetupHint" class="setup-hint"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 2. SIGNED-IN WORKSPACE ==================== -->
+    <section id="appView" class="hidden">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#c7d2fe" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              <path d="m9 12 2 2 4-4"/>
+            </svg>
+          </div>
+          <div>
+            <h1>Expense Approval Console</h1>
+            <p id="workspaceSubtitle">Indian Rupees (₹) · Invite-Only Workspace</p>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <div class="user-chip">
+            <strong id="userName"></strong>
+            <span class="email" id="userEmail"></span>
+            <span id="userRoleBadge" class="role-badge"></span>
+          </div>
+          <button id="refreshBtn" class="btn-glass hidden" type="button" onclick="refreshCurrentView()">
+            Refresh
+          </button>
+          <button class="btn-glass" type="button" onclick="handleLogout()">
+            Sign Out
+          </button>
+        </div>
+      </header>
+
+      <!-- Manager tab switcher (Managers can review queue OR submit their own expense) -->
+      <nav id="managerTabs" class="nav-tabs hidden" aria-label="Manager sections">
+        <button id="tabQueue" class="btn-glass active" type="button" onclick="switchManagerTab('queue')">
+          Manager Approval Queue
+        </button>
+        <button id="tabSubmit" class="btn-glass" type="button" onclick="switchManagerTab('submit')">
+          Submit My Expense
+        </button>
+      </nav>
+
+      <div id="globalError" class="banner error" role="alert"></div>
+      <div id="globalSuccess" class="banner success" role="status"></div>
+
+      <!-- ==================== EMPLOYEE / SUBMIT EXPENSE VIEW ==================== -->
+      <section id="submitView" class="employee-layout hidden">
+        <div class="glass-panel">
+          <h2 class="panel-title">Submit Expense</h2>
+          <p class="panel-sub">
+            Clean INR claims under <strong id="formLimitLabel">₹2,000</strong> are approved right away.
+            Larger claims, foreign currency claims, and flagged claims go to a manager.
+          </p>
+
+          <form id="expenseForm" class="form-grid" onsubmit="handleExpenseSubmit(event)">
+            <div class="field">
+              <label>Submitter (from Google login)</label>
+              <div class="locked-submitter">
+                <span id="lockedSubmitterEmail"></span>
+                <span class="pill pill-indigo">Verified</span>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="field">
+                <label for="expAmount">Amount</label>
+                <input id="expAmount" name="amount" type="number" step="0.01" min="0.01" placeholder="e.g. 1450" required />
+              </div>
+              <div class="field">
+                <label for="expCurrency">Currency</label>
+                <select id="expCurrency" name="currency">
+                  <option value="INR" selected>INR (₹)</option>
+                  <option value="USD">USD ($)</option>
+                  <option value="EUR">EUR (€)</option>
+                  <option value="GBP">GBP (£)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="field">
+                <label for="expCategory">Category</label>
+                <select id="expCategory" name="category" required>
+                  <option value="meals">Meals &amp; Client Dining</option>
+                  <option value="travel">Travel &amp; Commute</option>
+                  <option value="office_supplies">Office Supplies</option>
+                  <option value="software">Software &amp; Subscriptions</option>
+                  <option value="lodging">Hotel &amp; Lodging</option>
+                  <option value="equipment">Work Equipment</option>
+                  <option value="other">Other</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="expDate">Expense Date</label>
+                <input id="expDate" name="date" type="date" required />
+                <span class="field-hint">Today or earlier only (future dates are rejected).</span>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="expDescription">Description / Business Purpose</label>
+              <textarea id="expDescription" name="description" placeholder="Example: Cab ride to client meeting in Bengaluru" required></textarea>
+              <span class="field-hint">
+                Do not include Aadhaar, PAN, card numbers, or SSNs—any private numbers found are stripped before saving.
+              </span>
+            </div>
+
+            <button id="submitExpenseBtn" class="btn-primary" type="submit">
+              Submit Expense Claim
+            </button>
+          </form>
+        </div>
+
+        <div class="glass-panel">
+          <h2 class="panel-title">My Submitted Claims</h2>
+          <p class="panel-sub">Track whether your claims were auto-approved, waiting on a manager, or decided.</p>
+          <div id="myClaimsList" class="claims-list">
+            <div class="state-card">
+              <h3>No claims submitted yet</h3>
+              <p>Use the Submit Expense form to send your first claim.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== MANAGER APPROVAL DASHBOARD VIEW ==================== -->
+      <section id="managerView" class="hidden">
+        <section class="kpi-grid" aria-label="Queue metrics">
+          <div class="kpi-card">
+            <div class="kpi-label">Pending Approvals</div>
+            <div class="kpi-value" id="kpiCount">0</div>
+            <div class="kpi-sub">Claims waiting for a manager decision</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Pending INR Total</div>
+            <div class="kpi-value" id="kpiVolume">₹0.00</div>
+            <div class="kpi-sub" id="kpiVolumeSub">Combined pending INR claims</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Security &amp; Manual-Only Alerts</div>
+            <div class="kpi-value" id="kpiAlerts">0</div>
+            <div class="kpi-sub">Security flags or "Not reviewed by AI" claims</div>
+          </div>
+        </section>
+
+        <div class="section-header">
+          <h2>
+            Pending Expense Requests
+            <span class="count-chip" id="sectionCount">0</span>
+          </h2>
+        </div>
+
+        <div id="cardsGrid" class="cards-grid"></div>
+
+        <div class="section-header">
+          <h2>Recent Decisions</h2>
+        </div>
+        <div id="recentDecisionsList" class="claims-list"></div>
+      </section>
+    </section>
+  </main>
+
+  <!-- Slide-Out Decision Confirmation Modal -->
+  <div id="modalBackdrop" class="modal-backdrop" onclick="closeModal()"></div>
+  <aside id="reviewModal" class="slide-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-header">
+      <h3 id="modalTitle">Decision Recorded</h3>
+      <button class="btn-close" type="button" onclick="closeModal()" aria-label="Close">&times;</button>
+    </div>
+    <div id="modalBody" class="modal-body"></div>
+  </aside>
+
+  <script>
+    let currentUser = null;
+    let appConfig = { google_client_id: "", currency: "INR", auto_approve_threshold: 2000 };
+    let currentPending = [];
+    let activeManagerTab = "queue";
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function formatMoney(amount, currency = "INR") {
+      const code = String(currency || "INR").toUpperCase();
+      const num = Number(amount || 0);
+      try {
+        const locale = code === "INR" ? "en-IN" : "en-US";
+        return new Intl.NumberFormat(locale, {
+          style: "currency",
+          currency: code,
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }).format(num);
+      } catch {
+        return `${code} ${num.toFixed(2)}`;
+      }
+    }
+
+    function formatCategory(raw) {
+      const key = String(raw || "").trim().toLowerCase();
+      const labels = {
+        meals: "Meals & Client Dining",
+        travel: "Travel & Commute",
+        office_supplies: "Office Supplies",
+        software: "Software & Subscriptions",
+        lodging: "Hotel & Lodging",
+        equipment: "Work Equipment",
+        other: "Other",
+      };
+      return labels[key] || String(raw || "");
+    }
+
+    function formatRecommendation(action) {
+      const key = String(action || "").trim().toLowerCase();
+      const labels = {
+        approve: "Approve",
+        reject: "Reject",
+        request_more_info: "Ask for more info",
+      };
+      return labels[key] || "Manual review";
+    }
+
+    function formatRiskLevel(level) {
+      const key = String(level || "").trim().toLowerCase();
+      const labels = { low: "Low", medium: "Medium", high: "High" };
+      return labels[key] || "Unscored";
+    }
+
+    function formatPiiCategory(cat) {
+      const key = String(cat || "").trim().toUpperCase();
+      const labels = {
+        AADHAAR: "Aadhaar",
+        PAN: "PAN",
+        CREDIT_CARD: "Card number",
+        SSN: "SSN",
+      };
+      return labels[key] || cat;
+    }
+
+    function formatSecurityRule(rule) {
+      const key = String(rule || "").trim().toLowerCase();
+      const labels = {
+        instruction_override: "Attempt to override rules",
+        forced_approval: "Attempt to force approval",
+        policy_bypass: "Attempt to skip review",
+        output_manipulation: "Attempt to fake AI decision",
+        suppression_attempt: "Attempt to hide alert",
+        role_or_delimiter_hijack: "Attempt to spoof system role",
+      };
+      return labels[key] || rule;
+    }
+
+    function formatReviewer(reviewer) {
+      if (String(reviewer || "") === "system:auto_approve") {
+        return "Automatic (under limit)";
+      }
+      return String(reviewer || "");
+    }
+
+    function setBanner(id, message) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      if (message) {
+        el.textContent = message;
+        el.classList.add("visible");
+      } else {
+        el.textContent = "";
+        el.classList.remove("visible");
+      }
+    }
+
+    function setTodayDateMax() {
+      const dateInput = document.getElementById("expDate");
+      if (!dateInput) return;
+      const now = new Date();
+      const yyyy = now.getFullYear();
+      const mm = String(now.getMonth() + 1).padStart(2, "0");
+      const dd = String(now.getDate()).padStart(2, "0");
+      const todayStr = `${yyyy}-${mm}-${dd}`;
+      dateInput.max = todayStr;
+      if (!dateInput.value) dateInput.value = todayStr;
+    }
+
+    function showGoogleConfigHelp() {
+      setBanner(
+        "loginError",
+        "Google Sign-In Client ID is not configured yet on this server. Set GOOGLE_OAUTH_CLIENT_ID in your environment variables and reload."
+      );
+    }
+
+    async function handleGoogleCredential(response) {
+      setBanner("loginError", "");
+      try {
+        const res = await fetch("/auth/google", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ credential: response.credential }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || "Sign-in was refused.");
+        }
+        currentUser = data.user;
+        renderWorkspace();
+      } catch (err) {
+        setBanner("loginError", err.message || "Google sign-in failed.");
+      }
+    }
+
+    function initGoogleSignInButton() {
+      const container = document.getElementById("googleBtnContainer");
+      const fallbackBtn = document.getElementById("googleFallbackBtn");
+      const hint = document.getElementById("googleSetupHint");
+
+      if (!appConfig.google_client_id) {
+        fallbackBtn.classList.remove("hidden");
+        hint.textContent = "Server waiting for GOOGLE_OAUTH_CLIENT_ID setup.";
+        return;
+      }
+
+      const tryRender = () => {
+        if (window.google && window.google.accounts && window.google.accounts.id) {
+          fallbackBtn.classList.add("hidden");
+          container.innerHTML = "";
+          window.google.accounts.id.initialize({
+            client_id: appConfig.google_client_id,
+            callback: handleGoogleCredential,
+          });
+          window.google.accounts.id.renderButton(container, {
+            theme: "filled_blue",
+            size: "large",
+            width: 340,
+            shape: "pill",
+            text: "signin_with",
+          });
+          hint.textContent = "Protected by invite-only Google Sign-In.";
+        } else {
+          fallbackBtn.classList.remove("hidden");
+          hint.textContent = "Sign in with your invited Google Workspace or Gmail account.";
+          setTimeout(() => {
+            if (window.google && window.google.accounts && window.google.accounts.id) {
+              tryRender();
+            }
+          }, 800);
+        }
+      };
+
+      tryRender();
+    }
+
+    async function handleLogout() {
+      await fetch("/auth/logout", { method: "POST" });
+      currentUser = null;
+      document.getElementById("appView").classList.add("hidden");
+      document.getElementById("loginView").classList.remove("hidden");
+      setBanner("globalError", "");
+      setBanner("globalSuccess", "");
+      initGoogleSignInButton();
+    }
+
+    function switchManagerTab(tab) {
+      activeManagerTab = tab;
+      document.getElementById("tabQueue").classList.toggle("active", tab === "queue");
+      document.getElementById("tabSubmit").classList.toggle("active", tab === "submit");
+      document.getElementById("managerView").classList.toggle("hidden", tab !== "queue");
+      document.getElementById("submitView").classList.toggle("hidden", tab !== "submit");
+      if (tab === "queue") {
+        fetchPending();
+      } else {
+        fetchMyClaims();
+      }
+    }
+
+    function refreshCurrentView() {
+      if (!currentUser) return;
+      if (currentUser.role === "manager" && activeManagerTab === "queue") {
+        fetchPending();
+      } else {
+        fetchMyClaims();
+      }
+    }
+
+    function renderWorkspace() {
+      document.getElementById("loginView").classList.add("hidden");
+      document.getElementById("appView").classList.remove("hidden");
+
+      document.getElementById("userName").textContent = currentUser.name;
+      document.getElementById("userEmail").textContent = currentUser.email;
+      const roleBadge = document.getElementById("userRoleBadge");
+      roleBadge.textContent = currentUser.role;
+      roleBadge.className = `role-badge ${currentUser.role}`;
+      document.getElementById("lockedSubmitterEmail").textContent = currentUser.email;
+      document.getElementById("refreshBtn").classList.remove("hidden");
+
+      const limitText = formatMoney(appConfig.auto_approve_threshold, "INR");
+      document.getElementById("formLimitLabel").textContent = limitText;
+      setTodayDateMax();
+
+      if (currentUser.role === "manager") {
+        document.getElementById("workspaceSubtitle").textContent =
+          "Manager Approval Console · Indian Rupees (₹)";
+        document.getElementById("managerTabs").classList.remove("hidden");
+        switchManagerTab("queue");
+      } else {
+        document.getElementById("workspaceSubtitle").textContent =
+          "Employee Expense Submission · Indian Rupees (₹)";
+        document.getElementById("managerTabs").classList.add("hidden");
+        document.getElementById("managerView").classList.add("hidden");
+        document.getElementById("submitView").classList.remove("hidden");
+        fetchMyClaims();
+      }
+    }
+
+    async function handleExpenseSubmit(event) {
+      event.preventDefault();
+      setBanner("globalError", "");
+      setBanner("globalSuccess", "");
+
+      const btn = document.getElementById("submitExpenseBtn");
+      btn.disabled = true;
+      btn.textContent = "Submitting...";
+
+      const payload = {
+        amount: parseFloat(document.getElementById("expAmount").value),
+        currency: document.getElementById("expCurrency").value,
+        category: document.getElementById("expCategory").value,
+        date: document.getElementById("expDate").value,
+        description: document.getElementById("expDescription").value.trim(),
+      };
+
+      try {
+        const res = await fetch("/api/expenses", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || `Could not submit claim (status ${res.status}).`);
+        }
+
+        if (data.status === "auto_approved") {
+          setBanner(
+            "globalSuccess",
+            `Claim auto-approved! ${data.message || ""}`
+          );
+        } else if (data.security_event) {
+          setBanner(
+            "globalSuccess",
+            "Claim was sent to a manager for security review."
+          );
+        } else if (data.ai_reviewed === false) {
+          setBanner(
+            "globalSuccess",
+            "Claim sent to a manager (marked 'not reviewed by AI')."
+          );
+        } else {
+          setBanner(
+            "globalSuccess",
+            "Claim sent to a manager for approval."
+          );
+        }
+
+        document.getElementById("expAmount").value = "";
+        document.getElementById("expDescription").value = "";
+        await fetchMyClaims();
+      } catch (err) {
+        setBanner("globalError", err.message || "Submission failed.");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Submit Expense Claim";
+      }
+    }
+
+    function statusPillHtml(status) {
+      const s = String(status || "").toLowerCase();
+      if (s === "auto_approved") return `<span class="pill pill-green">Auto-Approved</span>`;
+      if (s === "approved") return `<span class="pill pill-green">Approved</span>`;
+      if (s === "rejected") return `<span class="pill pill-red">Rejected</span>`;
+      return `<span class="pill pill-amber">Pending Manager</span>`;
+    }
+
+    async function fetchMyClaims() {
+      try {
+        const res = await fetch("/api/my-expenses");
+        if (res.status === 401) {
+          handleLogout();
+          return;
+        }
+        const data = await res.json();
+        const claims = data.claims || [];
+        const container = document.getElementById("myClaimsList");
+
+        if (!claims.length) {
+          container.innerHTML = `
+            <div class="state-card">
+              <h3>No claims submitted yet</h3>
+              <p>Use the Submit Expense form to send your first claim.</p>
+            </div>`;
+          return;
+        }
+
+        container.innerHTML = claims.map((c) => {
+          const exp = c.expense || {};
+          const noAiTag = c.ai_reviewed === false && c.status !== "auto_approved"
+            ? `<span class="pill pill-amber">Not reviewed by AI</span>`
+            : "";
+          const piiTag = (c.redacted_pii_categories || []).length
+            ? `<span class="pill pill-cyan">Private numbers hidden</span>`
+            : "";
+          return `
+            <div class="claim-row">
+              <div class="claim-row-top">
+                <span class="claim-amount">${escapeHtml(formatMoney(exp.amount, exp.currency || "INR"))}</span>
+                <div class="pill-row">
+                  ${statusPillHtml(c.status)}
+                  ${noAiTag}
+                  ${piiTag}
+                </div>
+              </div>
+              <div class="claim-meta">
+                ${escapeHtml(exp.expense_id || "")} &middot; ${escapeHtml(formatCategory(exp.category || ""))} &middot; ${escapeHtml(exp.date || "")}
+              </div>
+              <div class="claim-desc">${escapeHtml(exp.description || "")}</div>
+              ${c.reason ? `<div class="claim-meta">${escapeHtml(c.reason)}</div>` : ""}
+            </div>
+          `;
+        }).join("");
+      } catch (err) {
+        setBanner("globalError", err.message || "Could not load your claims.");
+      }
+    }
+
+    async function fetchPending() {
+      setBanner("globalError", "");
+      try {
+        const res = await fetch("/api/pending");
+        if (res.status === 401) {
+          handleLogout();
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || "Unable to load pending approvals.");
+        }
+
+        currentPending = data.pending || [];
+        renderPendingCards(currentPending);
+        renderRecentDecisions(data.recent_decisions || []);
+      } catch (err) {
+        setBanner("globalError", err.message || "Failed to load manager queue.");
+      }
+    }
+
+    function renderPendingCards(items) {
+      const grid = document.getElementById("cardsGrid");
+      document.getElementById("kpiCount").textContent = String(items.length);
+      document.getElementById("sectionCount").textContent = String(items.length);
+
+      let inrTotal = 0;
+      let foreignCount = 0;
+      let alertCount = 0;
+      items.forEach((item) => {
+        const exp = item.expense || {};
+        if (String(exp.currency || "INR").toUpperCase() === "INR") {
+          inrTotal += Number(exp.amount || 0);
+        } else {
+          foreignCount += 1;
+        }
+        if (item.security_event || item.ai_reviewed === false || (item.risk_review && item.risk_review.risk_level === "high")) {
+          alertCount += 1;
+        }
+      });
+
+      document.getElementById("kpiVolume").textContent = formatMoney(inrTotal, "INR");
+      document.getElementById("kpiVolumeSub").textContent = foreignCount
+        ? `Plus ${foreignCount} foreign-currency claim(s)`
+        : "Combined pending INR claims";
+      document.getElementById("kpiAlerts").textContent = String(alertCount);
+
+      if (!items.length) {
+        grid.innerHTML = `
+          <div class="state-card">
+            <h3>All caught up!</h3>
+            <p>There are no expense claims waiting for manager approval right now.</p>
+          </div>`;
+        return;
+      }
+
+      grid.innerHTML = items.map((item, idx) => {
+        const exp = item.expense || {};
+        const currency = String(exp.currency || "INR").toUpperCase();
+        const isForeign = currency !== "INR";
+        const isSecurity = Boolean(item.security_event);
+        const notReviewedByAi = item.ai_reviewed === false;
+        const rr = item.risk_review;
+        const pii = (item.security_report && item.security_report.redacted_categories) || [];
+
+        const badges = [];
+        if (isForeign) badges.push(`<span class="pill pill-cyan">Foreign Currency (${escapeHtml(currency)})</span>`);
+        if (isSecurity) badges.push(`<span class="pill pill-red">Security Alert</span>`);
+        if (notReviewedByAi) badges.push(`<span class="pill pill-amber">Not reviewed by AI</span>`);
+        if (!isSecurity && !notReviewedByAi && rr) {
+          const riskCls = rr.risk_level === "high" ? "pill-red" : rr.risk_level === "medium" ? "pill-amber" : "pill-green";
+          badges.push(`<span class="pill ${riskCls}">AI Risk: ${escapeHtml(formatRiskLevel(rr.risk_level))}</span>`);
+        }
+        if (pii.length) {
+          badges.push(`<span class="pill pill-indigo">Hidden: ${escapeHtml(pii.map(formatPiiCategory).join(", "))}</span>`);
+        }
+
+        let reviewBoxHtml = "";
+        if (isSecurity) {
+          const fields = (item.security_report && item.security_report.matched_injection_fields) || [];
+          const rules = (item.security_report && item.security_report.matched_injection_rules) || [];
+          const plainRules = rules.map(formatSecurityRule).join(", ") || "Suspicious instructions";
+          reviewBoxHtml = `
+            <div class="risk-box security">
+              <div class="risk-box-title">
+                <span>Security Alert · Not reviewed by AI</span>
+              </div>
+              <div class="risk-summary">
+                Suspicious instructions were found in: <strong>${escapeHtml(fields.join(", ") || "claim text")}</strong>.
+                AI review was skipped. Reason: ${escapeHtml(plainRules)}.
+              </div>
+            </div>`;
+        } else if (notReviewedByAi) {
+          reviewBoxHtml = `
+            <div class="risk-box no-ai">
+              <div class="risk-box-title">
+                <span>Not reviewed by AI</span>
+              </div>
+              <div class="risk-summary">
+                Gemini was unavailable when this claim arrived, so it is marked <strong>not reviewed by AI</strong>. Please check all details manually before deciding.
+              </div>
+            </div>`;
+        } else if (rr) {
+          const factors = Array.isArray(rr.risk_factors) ? rr.risk_factors : [];
+          reviewBoxHtml = `
+            <div class="risk-box">
+              <div class="risk-box-title">
+                <span>Gemini AI Risk Summary</span>
+                <span>Suggested: ${escapeHtml(formatRecommendation(rr.recommended_action))}</span>
+              </div>
+              <div class="risk-summary">${escapeHtml(rr.summary || "")}</div>
+              ${factors.length ? `<ul class="risk-factors">${factors.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>` : ""}
+            </div>`;
+        }
+
+        const actionAreaHtml = item.is_own_claim
+          ? `<div class="own-claim-lock">This is your own claim. Another manager must review and decide it.</div>`
+          : `
+            <input id="notes-${idx}" class="notes-input" type="text" placeholder="Optional manager note..." />
+            <div class="card-actions">
+              <button class="btn-action btn-approve" type="button" onclick="handleDecision(${idx}, 'approved', this)">
+                Approve
+              </button>
+              <button class="btn-action btn-reject" type="button" onclick="handleDecision(${idx}, 'rejected', this)">
+                Reject
+              </button>
+            </div>`;
+
+        return `
+          <article id="card-${idx}" class="expense-card">
+            <div class="card-top">
+              <div>
+                <div class="card-amount">${escapeHtml(formatMoney(exp.amount, currency))}</div>
+                <div class="card-id">${escapeHtml(exp.expense_id || item.interrupt_id)}</div>
+              </div>
+              <div class="pill-row">${badges.join("")}</div>
+            </div>
+
+            <div class="card-meta-grid">
+              <div>Submitter<strong>${escapeHtml(exp.submitter || "unknown")}</strong></div>
+              <div>Category &amp; Date<strong>${escapeHtml(formatCategory(exp.category || ""))} · ${escapeHtml(exp.date || "")}</strong></div>
+            </div>
+
+            <div class="description-box">${escapeHtml(exp.description || "")}</div>
+            ${reviewBoxHtml}
+            ${actionAreaHtml}
+          </article>
+        `;
+      }).join("");
+    }
+
+    function renderRecentDecisions(items) {
+      const list = document.getElementById("recentDecisionsList");
+      if (!items.length) {
+        list.innerHTML = `<div class="claim-meta">No completed decisions yet.</div>`;
+        return;
+      }
+
+      list.innerHTML = items.map((item) => {
+        const exp = item.expense || {};
+        const noAiTag = item.ai_reviewed === false && item.status !== "auto_approved"
+          ? `<span class="pill pill-amber">Not reviewed by AI</span>`
+          : "";
+        return `
+          <div class="claim-row">
+            <div class="claim-row-top">
+              <span class="claim-amount">${escapeHtml(formatMoney(exp.amount, exp.currency || "INR"))}</span>
+              <div class="pill-row">
+                ${statusPillHtml(item.status)}
+                ${noAiTag}
+              </div>
+            </div>
+            <div class="claim-meta">
+              ${escapeHtml(exp.expense_id || "")} &middot; Submitter: ${escapeHtml(exp.submitter || "")} &middot; Reviewer: ${escapeHtml(formatReviewer(item.reviewer || ""))}
+            </div>
+            <div class="claim-desc">${escapeHtml(item.reason || "")}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function handleDecision(idx, decision, clickedBtn) {
+      const item = currentPending[idx];
+      if (!item) return;
+
+      const cardEl = document.getElementById(`card-${idx}`);
+      const notesEl = document.getElementById(`notes-${idx}`);
+      const buttons = cardEl ? cardEl.querySelectorAll(".btn-action") : [];
+      buttons.forEach((b) => { b.disabled = true; });
+      clickedBtn.textContent = decision === "approved" ? "Approving..." : "Rejecting...";
+      setBanner("globalError", "");
+
+      try {
+        const res = await fetch(`/api/action/${encodeURIComponent(item.session_id)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            interrupt_id: item.interrupt_id,
+            decision,
+            notes: notesEl ? notesEl.value.trim() : "",
+            user_id: item.user_id,
+          }),
+        });
+        const result = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(result.detail || `Action failed (status ${res.status}).`);
+        }
+
+        openReviewModal(item, result);
+        await fetchPending();
+      } catch (err) {
+        setBanner("globalError", err.message || "Could not record decision.");
+        buttons.forEach((b) => { b.disabled = false; });
+        clickedBtn.textContent = decision === "approved" ? "Approve" : "Reject";
+      }
+    }
+
+    function openReviewModal(item, result) {
+      const decision = String(result.decision || "completed").toLowerCase();
+      const isApproved = decision === "approved";
+      const exp = item.expense || {};
+      const outcome = result.outcome || {};
+
+      document.getElementById("modalBody").innerHTML = `
+        <div class="decision-banner ${isApproved ? "approved" : "rejected"}">
+          <div>
+            <strong>${isApproved ? "EXPENSE APPROVED" : "EXPENSE REJECTED"}</strong>
+            <div style="font-size:0.82rem;opacity:0.9;margin-top:3px;">
+              ${escapeHtml(exp.expense_id || item.interrupt_id)} &middot; ${escapeHtml(formatMoney(exp.amount, exp.currency || "INR"))}
+            </div>
+          </div>
+          <span class="pill ${isApproved ? "pill-green" : "pill-red"}">${escapeHtml(decision)}</span>
+        </div>
+
+        <div class="review-panel">
+          <div class="review-panel-label">Recorded Summary</div>
+          <div class="review-text">${escapeHtml(result.compliance_review || "Decision recorded.")}</div>
+        </div>
+
+        <div class="review-panel">
+          <div class="review-panel-label">Audit Details</div>
+          <div class="review-text">Reviewer: ${escapeHtml(result.reviewer || "")} (${escapeHtml(result.reviewer_email || "")})
+AI Review: ${outcome.ai_reviewed === false ? "Not reviewed by AI" : "Reviewed by Gemini AI"}
+Reason: ${escapeHtml(outcome.reason || "")}</div>
+        </div>
+      `;
+
+      document.getElementById("modalBackdrop").classList.add("open");
+      document.getElementById("reviewModal").classList.add("open");
+    }
+
+    function closeModal() {
+      document.getElementById("modalBackdrop").classList.remove("open");
+      document.getElementById("reviewModal").classList.remove("open");
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeModal();
+    });
+
+    async function bootstrap() {
+      try {
+        const cfgRes = await fetch("/auth/config");
+        if (cfgRes.ok) {
+          appConfig = await cfgRes.json();
+          document.getElementById("loginLimitLabel").textContent = formatMoney(
+            appConfig.auto_approve_threshold,
+            "INR"
+          );
+        }
+      } catch {}
+
+      try {
+        const meRes = await fetch("/auth/me");
+        if (meRes.ok) {
+          const meData = await meRes.json();
+          currentUser = meData.user;
+          renderWorkspace();
+          return;
+        }
+      } catch {}
+
+      document.getElementById("loginView").classList.remove("hidden");
+      document.getElementById("appView").classList.add("hidden");
+      initGoogleSignInButton();
+    }
+
+    bootstrap();
+  </script>
+</body>
+</html>

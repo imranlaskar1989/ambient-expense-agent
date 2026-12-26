@@ -1,57 +1,74 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deploys the Manager Dashboard to Cloud Run and grants its runtime service account
-# Vertex AI / Agent Runtime permissions (`roles/aiplatform.user`) to query sessions
-# and resume paused Agent Runtime workflows.
+# Deploys the unified Expense Approval App (Login + Employee Form + Manager Dashboard
+# + In-Process ADK Workflow) to Google Cloud Run (Starter Tier friendly, zero Agent Runtime).
 
 PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-$(gcloud config get-value project 2>/dev/null)}"
-REGION="${GOOGLE_CLOUD_LOCATION:-us-east1}"
-SERVICE_NAME="${SERVICE_NAME:-expense-manager-dashboard}"
-AGENT_RUNTIME_ID="${AGENT_RUNTIME_ID:-}"
+REGION="${GOOGLE_CLOUD_LOCATION:-asia-south1}"
+SERVICE_NAME="${SERVICE_NAME:-expense-approval-app}"
+GOOGLE_OAUTH_CLIENT_ID="${GOOGLE_OAUTH_CLIENT_ID:-}"
+MANAGER_EMAILS="${MANAGER_EMAILS:-}"
+EMPLOYEE_EMAILS="${EMPLOYEE_EMAILS:-}"
+SESSION_SECRET="${SESSION_SECRET:-}"
+GEMINI_API_KEY="${GEMINI_API_KEY:-}"
+AUTO_APPROVE_THRESHOLD="${AUTO_APPROVE_THRESHOLD:-2000}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
   echo "Error: GOOGLE_CLOUD_PROJECT is not set." >&2
   exit 1
 fi
 
-if [[ -z "${AGENT_RUNTIME_ID}" ]]; then
-  echo "Error: AGENT_RUNTIME_ID is not set (e.g. projects/${PROJECT_ID}/locations/${REGION}/reasoningEngines/<ID>)." >&2
+if [[ -z "${GOOGLE_OAUTH_CLIENT_ID}" ]]; then
+  echo "Error: Set GOOGLE_OAUTH_CLIENT_ID before deploying." >&2
   exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${SESSION_SECRET}" ]]; then
+  echo "Error: Set SESSION_SECRET (at least 32 random characters) before deploying." >&2
+  exit 1
+fi
 
-echo "Deploying ${SERVICE_NAME} to Cloud Run (project=${PROJECT_ID}, region=${REGION})..."
+if [[ "${SESSION_SECRET}" == *"replace-with"* || "${#SESSION_SECRET}" -lt 32 ]]; then
+  echo "Error: SESSION_SECRET must be a real random string of at least 32 characters (not the sample text from .env.example)." >&2
+  exit 1
+fi
+
+if [[ -z "${GEMINI_API_KEY}" ]]; then
+  echo "Warning: GEMINI_API_KEY is not set; high-value claims will be sent to managers marked 'not reviewed by AI'." >&2
+fi
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Write a temporary YAML env-vars file so comma-separated MANAGER_EMAILS and
+# EMPLOYEE_EMAILS (with multiple emails) and special characters in secrets are
+# passed safely without breaking gcloud's comma delimiter.
+ENV_FILE="$(mktemp "${TMPDIR:-/tmp}/expense-env.XXXXXX.yaml")"
+chmod 600 "${ENV_FILE}"
+trap 'rm -f "${ENV_FILE}"' EXIT
+
+yaml_single_quote() {
+  local val="$1"
+  val="${val//\'/\'\'}"
+  printf "'%s'" "${val}"
+}
+
+{
+  printf 'GOOGLE_OAUTH_CLIENT_ID: %s\n' "$(yaml_single_quote "${GOOGLE_OAUTH_CLIENT_ID}")"
+  printf 'MANAGER_EMAILS: %s\n' "$(yaml_single_quote "${MANAGER_EMAILS}")"
+  printf 'EMPLOYEE_EMAILS: %s\n' "$(yaml_single_quote "${EMPLOYEE_EMAILS}")"
+  printf 'SESSION_SECRET: %s\n' "$(yaml_single_quote "${SESSION_SECRET}")"
+  printf 'COOKIE_SECURE: %s\n' "$(yaml_single_quote "true")"
+  printf 'AUTO_APPROVE_THRESHOLD: %s\n' "$(yaml_single_quote "${AUTO_APPROVE_THRESHOLD}")"
+  if [[ -n "${GEMINI_API_KEY}" ]]; then
+    printf 'GEMINI_API_KEY: %s\n' "$(yaml_single_quote "${GEMINI_API_KEY}")"
+  fi
+} > "${ENV_FILE}"
+
+echo "Deploying unified ${SERVICE_NAME} to Cloud Run (project=${PROJECT_ID}, region=${REGION})..."
 gcloud run deploy "${SERVICE_NAME}" \
-  --source "${SCRIPT_DIR}" \
+  --source "${ROOT_DIR}" \
   --project "${PROJECT_ID}" \
   --region "${REGION}" \
   --allow-unauthenticated \
-  --set-env-vars "GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=${REGION},AGENT_RUNTIME_ID=${AGENT_RUNTIME_ID}"
-
-# Resolve the Cloud Run service's runtime service account (falls back to default compute SA).
-RUNTIME_SA="$(gcloud run services describe "${SERVICE_NAME}" \
-  --project "${PROJECT_ID}" \
-  --region "${REGION}" \
-  --format 'value(spec.template.spec.serviceAccountName)')"
-
-if [[ -z "${RUNTIME_SA}" ]]; then
-  PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format 'value(projectNumber)')"
-  RUNTIME_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
-fi
-
-echo "Granting roles/aiplatform.user to runtime service account: ${RUNTIME_SA}"
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-  --member "serviceAccount:${RUNTIME_SA}" \
-  --role "roles/aiplatform.user" \
-  --condition=None >/dev/null
-
-DASHBOARD_URL="$(gcloud run services describe "${SERVICE_NAME}" \
-  --project "${PROJECT_ID}" \
-  --region "${REGION}" \
-  --format 'value(status.url)')"
-
-echo ""
-echo "Deployment complete!"
-echo "Dashboard URL: ${DASHBOARD_URL}"
+  --env-vars-file "${ENV_FILE}"

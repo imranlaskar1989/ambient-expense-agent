@@ -1,95 +1,31 @@
-# ambient-expense-agent
+# Expense Approval App (INR · Invite-Only · Starter Tier Ready)
 
-Simple ReAct agent
-Agent generated with `agents-cli` version `1.19.0`
+Unified, invite-only expense approval web app powered by Google ADK 2.0's in-process graph `Workflow`—running the **Google Sign-In page**, **Employee Submit Expense form**, **Manager Approval Dashboard**, and **AI Risk Reviewer** together as one FastAPI application with **no Vertex AI Agent Runtime dependency** (fits Google Cloud's no-cost Cloud Run Starter Tier).
 
-## Project Structure
+## How It Works
 
-```
-ambient-expense-agent/
-├── app/         # Core agent code
-│   ├── agent.py               # Main agent logic
-│   ├── fast_api_app.py        # FastAPI Backend server
-│   └── app_utils/             # App utilities and helpers
-├── .github/                   # CI/CD pipeline configurations for GitHub Actions
-├── deployment/                # Infrastructure and deployment scripts
-├── tests/                     # Unit, integration, and load tests
-├── GEMINI.md                  # AI-assisted development guide
-└── pyproject.toml             # Project dependencies
-```
+1. **Invite-only Google Sign-In:** Only people whose Google email is listed in `MANAGER_EMAILS` or `EMPLOYEE_EMAILS` can sign in. Everyone else is refused.
+2. **Employee Submit Form:** Signed-in employees can only submit claims through the **Submit Expense** form (`POST /api/expenses`). Their email comes automatically from their Google login.
+3. **Privacy First:** Aadhaar, PAN, SSN, and credit-card numbers are removed *before* the claim enters the workflow, so originals are never stored in session history or logs.
+4. **Security & Date Checks:** Every field of every claim (including category, date, and small claims) is checked for suspicious attack instructions. Invalid or future dates are rejected.
+5. **Rupee (`₹`) Policy:**
+   - Clean INR claims strictly under **`₹2,000`** are approved automatically (zero AI calls).
+   - INR claims of **`₹2,000` or more** and **all non-INR claims** (any amount) go to a manager.
+   - If Gemini is unavailable or fails, the claim is still sent to a manager clearly marked **`not reviewed by AI`**.
+6. **Manager Approvals:** Only signed-in managers can approve or reject claims through the dashboard. The reviewer's name comes strictly from their Google login, and **nobody can approve their own claim** (checked by email).
+7. **Locked Down API:** Raw ADK/A2A/reasoning_engine endpoints (`/run`, `/run_sse`, `/apps/*`, `/a2a/*`, `/api/reasoning_engine`) are turned off for everyone, including managers.
 
-> 💡 **Tip:** Use [Antigravity CLI](https://antigravity.google/) for AI-assisted development - project context is pre-configured in `GEMINI.md`.
-
-## Requirements
-
-Before you begin, ensure you have:
-- **uv**: Python package manager (used for all dependency management in this project) - [Install](https://docs.astral.sh/uv/getting-started/installation/) ([add packages](https://docs.astral.sh/uv/concepts/dependencies/) with `uv add <package>`)
-- **agents-cli**: Agents CLI - Install with `uv tool install google-agents-cli`
-- **Google Cloud SDK**: For GCP services - [Install](https://cloud.google.com/sdk/docs/install)
-- **Terraform**: For infrastructure deployment - [Install](https://developer.hashicorp.com/terraform/downloads)
-
-
-## Quick Start
-
-Install `agents-cli` and its skills if not already installed:
+## Local Quick Start
 
 ```bash
-uvx google-agents-cli setup
+cp .env.example .env
+# Edit .env with GOOGLE_OAUTH_CLIENT_ID, MANAGER_EMAILS, EMPLOYEE_EMAILS, SESSION_SECRET
+uv sync
+uv run uvicorn app.fast_api_app:app --host 127.0.0.1 --port 8080
 ```
 
-Install required packages:
+## Running Tests
 
 ```bash
-agents-cli install
+uv run pytest tests/unit tests/integration submission_frontend/tests -v
 ```
-
-Test the agent with a local web server:
-
-```bash
-agents-cli playground
-```
-
-You can also use features from the [ADK](https://adk.dev/) CLI with `uv run adk`.
-
-## Commands
-
-| Command              | Description                                                                                 |
-| -------------------- | ------------------------------------------------------------------------------------------- |
-| `agents-cli install` | Install dependencies using uv                                                         |
-| `agents-cli playground` | Launch local development environment                                                  |
-| `agents-cli lint`    | Run code quality checks                                                               |
-| `agents-cli eval`    | Evaluate agent behavior (generate, grade, analyze, and more — see `agents-cli eval --help`) |
-| `uv run pytest tests/unit tests/integration` | Run unit and integration tests                                                        |
-| `agents-cli deploy`  | Deploy agent to Agent Runtime                                                                |
-| `agents-cli publish gemini` | Register deployed agent with Gemini                                    || [A2A Inspector](https://github.com/a2aproject/a2a-inspector) | Launch A2A Protocol Inspector                                                        |
-| `agents-cli infra single-project` | Set up single-project infrastructure using Terraform                              |
-
-## 🛠️ Project Management
-
-| Command | What It Does |
-|---------|--------------|
-| `agents-cli infra cicd` | One-command setup of entire CI/CD pipeline + infrastructure |
-| `agents-cli scaffold upgrade` | Auto-upgrade to latest version while preserving customizations |
-
----
-
-## Development
-
-Edit your agent logic in `app/agent.py` and test with `agents-cli playground` - it auto-reloads on save.
-
-## Deployment
-
-```bash
-gcloud config set project <your-project-id>
-agents-cli deploy
-```
-To set up your production infrastructure, run `agents-cli infra cicd`.
-
-## Observability
-
-Built-in telemetry exports to Cloud Trace, BigQuery, and Cloud Logging.
-
-## A2A Inspector
-
-This agent supports the [A2A Protocol](https://a2a-protocol.org/). Use the [A2A Inspector](https://github.com/a2aproject/a2a-inspector) to test interoperability.
-See the [A2A Inspector docs](https://github.com/a2aproject/a2a-inspector) for details.

@@ -15,14 +15,7 @@
 name: Deploy to Staging
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'app/**'
-      - 'tests/**'
-      - 'deployment/**'
-      - 'uv.lock'
+  workflow_dispatch:
 
 jobs:
   deploy_and_test_staging:
