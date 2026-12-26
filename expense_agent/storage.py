@@ -158,9 +158,11 @@ class SqliteExpenseStore:
                     reviewer TEXT,
                     reviewer_email TEXT DEFAULT '',
                     reason TEXT,
+                    manager_notes TEXT NOT NULL DEFAULT '',
                     ai_reviewed INTEGER NOT NULL DEFAULT 1,
                     ai_review_note TEXT,
                     review_reason TEXT,
+                    employee_review_reason TEXT,
                     security_event INTEGER NOT NULL DEFAULT 0,
                     redacted_pii_categories TEXT NOT NULL DEFAULT '[]',
                     risk_review TEXT,
@@ -184,6 +186,14 @@ class SqliteExpenseStore:
             if "receipt_hash" not in cols:
                 conn.execute(
                     "ALTER TABLE expenses ADD COLUMN receipt_hash TEXT NOT NULL DEFAULT ''"
+                )
+            if "employee_review_reason" not in cols:
+                conn.execute(
+                    "ALTER TABLE expenses ADD COLUMN employee_review_reason TEXT"
+                )
+            if "manager_notes" not in cols:
+                conn.execute(
+                    "ALTER TABLE expenses ADD COLUMN manager_notes TEXT NOT NULL DEFAULT ''"
                 )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_expenses_submitter_date ON expenses(submitter, date)"
@@ -215,9 +225,11 @@ class SqliteExpenseStore:
             "reviewer": row["reviewer"],
             "reviewer_email": row["reviewer_email"] or "",
             "reason": row["reason"],
+            "manager_notes": row["manager_notes"] or "",
             "ai_reviewed": bool(row["ai_reviewed"]),
             "ai_review_note": row["ai_review_note"],
             "review_reason": row["review_reason"],
+            "employee_review_reason": row["employee_review_reason"],
             "security_event": bool(row["security_event"]),
             "redacted_pii_categories": json.loads(row["redacted_pii_categories"] or "[]"),
             "risk_review": json.loads(row["risk_review"]) if row["risk_review"] else None,
@@ -261,21 +273,25 @@ class SqliteExpenseStore:
         shop: str,
         exclude_expense_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Finds an earlier non-rejected claim by the same person with the same amount, date, and shop."""
+        """Finds an earlier claim (including rejected ones) by the same person with the same amount, date, and shop."""
         target_shop = _normalize_shop_key(shop)
         rows = self.list_by_submitter(submitter_email, limit=500)
+        matches: list[dict[str, Any]] = []
         for row in rows:
             if exclude_expense_id and row["expense_id"] == exclude_expense_id:
-                continue
-            if row["status"] == "rejected":
                 continue
             if row["date"].strip() != bill_date.strip():
                 continue
             if abs(float(row["amount"]) - float(amount)) > 0.01:
                 continue
             if _normalize_shop_key(row.get("shop")) == target_shop:
-                return row
-        return None
+                matches.append(row)
+        if not matches:
+            return None
+        for match in matches:
+            if match.get("status") == "rejected":
+                return match
+        return matches[0]
 
     def find_duplicate_receipt_hash(
         self,
@@ -283,7 +299,7 @@ class SqliteExpenseStore:
         *,
         exclude_expense_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Finds ANY earlier non-rejected claim from ANY user with the same receipt photo hash."""
+        """Finds ANY earlier claim (including rejected ones) from ANY user with the same receipt photo hash."""
         cleaned = (receipt_hash or "").strip()
         if not cleaned:
             return None
@@ -291,17 +307,23 @@ class SqliteExpenseStore:
             rows = conn.execute(
                 """
                 SELECT * FROM expenses
-                WHERE receipt_hash = ? AND status != 'rejected'
+                WHERE receipt_hash = ?
                 ORDER BY created_at ASC
                 """,
                 (cleaned,),
             ).fetchall()
+            matches: list[dict[str, Any]] = []
             for r in rows:
                 d = self._row_to_dict(r)
                 if exclude_expense_id and d["expense_id"] == exclude_expense_id:
                     continue
-                return d
-        return None
+                matches.append(d)
+        if not matches:
+            return None
+        for match in matches:
+            if match.get("status") == "rejected":
+                return match
+        return matches[0]
 
     def save_claim(self, record: dict[str, Any]) -> None:
         now = datetime.now(UTC).isoformat()
@@ -319,18 +341,21 @@ class SqliteExpenseStore:
                 INSERT INTO expenses (
                     expense_id, session_id, user_id, submitter, amount, currency,
                     category, shop, description, date, status, reviewer, reviewer_email,
-                    reason, ai_reviewed, ai_review_note, review_reason, security_event,
+                    reason, manager_notes, ai_reviewed, ai_review_note, review_reason,
+                    employee_review_reason, security_event,
                     redacted_pii_categories, risk_review, security_report, receipt_info,
                     receipt_hash, ai_steps, interrupt_id, call_id, alert_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(expense_id) DO UPDATE SET
                     status=excluded.status,
                     reviewer=excluded.reviewer,
                     reviewer_email=excluded.reviewer_email,
                     reason=excluded.reason,
+                    manager_notes=excluded.manager_notes,
                     ai_reviewed=excluded.ai_reviewed,
                     ai_review_note=excluded.ai_review_note,
                     review_reason=excluded.review_reason,
+                    employee_review_reason=excluded.employee_review_reason,
                     security_event=excluded.security_event,
                     redacted_pii_categories=excluded.redacted_pii_categories,
                     risk_review=excluded.risk_review,
@@ -358,9 +383,11 @@ class SqliteExpenseStore:
                     record.get("reviewer"),
                     record.get("reviewer_email") or "",
                     record.get("reason"),
+                    record.get("manager_notes") or "",
                     1 if record.get("ai_reviewed", True) else 0,
                     record.get("ai_review_note"),
                     record.get("review_reason"),
+                    record.get("employee_review_reason"),
                     1 if record.get("security_event", False) else 0,
                     json.dumps(record.get("redacted_pii_categories") or []),
                     (
@@ -640,7 +667,8 @@ class FirestoreExpenseStore:
         else:
             from google.cloud import firestore
 
-            self._client = firestore.Client()
+            project = (os.getenv("GOOGLE_CLOUD_PROJECT") or "").strip() or None
+            self._client = firestore.Client(project=project)
         self._col = self._client.collection(collection_name)
 
     def get_by_expense_id(self, expense_id: str) -> dict[str, Any] | None:
@@ -663,18 +691,22 @@ class FirestoreExpenseStore:
         exclude_expense_id: str | None = None,
     ) -> dict[str, Any] | None:
         target_shop = _normalize_shop_key(shop)
+        matches: list[dict[str, Any]] = []
         for row in self.list_by_submitter(submitter_email, limit=500):
             if exclude_expense_id and row.get("expense_id") == exclude_expense_id:
-                continue
-            if row.get("status") == "rejected":
                 continue
             if str(row.get("date") or "").strip() != bill_date.strip():
                 continue
             if abs(float(row.get("amount", 0.0)) - float(amount)) > 0.01:
                 continue
             if _normalize_shop_key(row.get("shop")) == target_shop:
-                return row
-        return None
+                matches.append(row)
+        if not matches:
+            return None
+        for match in matches:
+            if match.get("status") == "rejected":
+                return match
+        return matches[0]
 
     def find_duplicate_receipt_hash(
         self,
@@ -685,14 +717,18 @@ class FirestoreExpenseStore:
         cleaned = (receipt_hash or "").strip()
         if not cleaned:
             return None
+        matches: list[dict[str, Any]] = []
         for d in self._col.where("receipt_hash", "==", cleaned).stream():
             row = d.to_dict()
-            if row.get("status") == "rejected":
-                continue
             if exclude_expense_id and row.get("expense_id") == exclude_expense_id:
                 continue
-            return row
-        return None
+            matches.append(row)
+        if not matches:
+            return None
+        for match in matches:
+            if match.get("status") == "rejected":
+                return match
+        return matches[0]
 
     def save_claim(self, record: dict[str, Any]) -> None:
         now = datetime.now(UTC).isoformat()

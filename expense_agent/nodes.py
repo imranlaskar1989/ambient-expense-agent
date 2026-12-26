@@ -272,7 +272,7 @@ def make_threshold_router(
         currency = node_input.currency.upper()
         default_currency = config.default_currency.upper()
 
-        # 1. Reused receipt photo from ANYONE -> send to manager.
+        # 1. Reused receipt photo from ANYONE (including previously rejected) -> send to manager.
         if expense_store is not None and isinstance(receipt_info, dict):
             r_hash = str(receipt_info.get("receipt_hash") or "").strip()
             if r_hash:
@@ -280,18 +280,48 @@ def make_threshold_router(
                     r_hash, exclude_expense_id=node_input.expense_id
                 )
                 if dup_photo is not None:
-                    reason = (
-                        f"Reused receipt photo: this exact receipt photo was already used on "
-                        f"claim {dup_photo['expense_id']} (submitted by {dup_photo['submitter']})."
+                    was_rejected = str(dup_photo.get("status") or "").strip().lower() == "rejected"
+                    same_submitter = (
+                        str(dup_photo.get("submitter") or "").strip().lower()
+                        == node_input.submitter.strip().lower()
                     )
-                    steps.append(f"Duplicate photo check: {reason}")
+                    if was_rejected:
+                        manager_reason = (
+                            f"Reused receipt photo (rejected before): this exact receipt photo was already used on "
+                            f"claim {dup_photo['expense_id']} (submitted by {dup_photo['submitter']}), "
+                            "which was rejected before."
+                        )
+                        employee_reason = (
+                            f"Reused receipt photo (rejected before): this receipt photo matches your earlier claim "
+                            f"{dup_photo['expense_id']}, which was rejected before."
+                            if same_submitter
+                            else "Reused receipt photo (rejected before): this receipt photo matches a claim "
+                            "that was rejected before and has been sent to a manager for review."
+                        )
+                    else:
+                        manager_reason = (
+                            f"Reused receipt photo: this exact receipt photo was already used on "
+                            f"claim {dup_photo['expense_id']} (submitted by {dup_photo['submitter']})."
+                        )
+                        employee_reason = (
+                            f"Reused receipt photo: you already used this receipt photo on your earlier claim "
+                            f"{dup_photo['expense_id']}."
+                            if same_submitter
+                            else "Reused receipt photo: this receipt photo was already used on another claim "
+                            "and has been sent to a manager for review."
+                        )
+                    steps.append(f"Duplicate photo check: {manager_reason}")
                     return Event(
                         output=expense_dict,
                         route="needs_review",
-                        state={"review_reason": reason, "ai_steps": steps},
+                        state={
+                            "review_reason": manager_reason,
+                            "employee_review_reason": employee_reason,
+                            "ai_steps": steps,
+                        },
                     )
 
-        # 2. Same bill sent twice (same person, amount, date, and shop) -> send to manager.
+        # 2. Same bill sent twice (including previously rejected) -> send to manager.
         if expense_store is not None:
             dup_bill = expense_store.find_duplicate_bill(
                 submitter_email=node_input.submitter,
@@ -302,15 +332,27 @@ def make_threshold_router(
             )
             if dup_bill is not None:
                 shop_label = node_input.shop or "same vendor"
-                reason = (
-                    f"Possible duplicate bill: matches your earlier claim {dup_bill['expense_id']} "
-                    f"for {format_amount(node_input.amount, currency)} on {node_input.date} ({shop_label})."
-                )
+                was_rejected = str(dup_bill.get("status") or "").strip().lower() == "rejected"
+                if was_rejected:
+                    reason = (
+                        f"Previously rejected bill: matches your earlier claim {dup_bill['expense_id']} "
+                        f"for {format_amount(node_input.amount, currency)} on {node_input.date} ({shop_label}), "
+                        "which was rejected before."
+                    )
+                else:
+                    reason = (
+                        f"Possible duplicate bill: matches your earlier claim {dup_bill['expense_id']} "
+                        f"for {format_amount(node_input.amount, currency)} on {node_input.date} ({shop_label})."
+                    )
                 steps.append(f"Duplicate bill check: {reason}")
                 return Event(
                     output=expense_dict,
                     route="needs_review",
-                    state={"review_reason": reason, "ai_steps": steps},
+                    state={
+                        "review_reason": reason,
+                        "employee_review_reason": reason,
+                        "ai_steps": steps,
+                    },
                 )
 
         # 3. Receipt mismatch (amount, currency, date, shop) or unreadable receipt -> send to manager.
@@ -531,6 +573,7 @@ def make_raise_alert_node(
         ExpenseReport,
         SecurityReport | None,
         str | None,
+        str | None,
         dict[str, Any] | None,
         list[str] | None,
     ],
@@ -544,6 +587,7 @@ def make_raise_alert_node(
         expense: ExpenseReport,
         security_report: SecurityReport | None = None,
         review_reason: str | None = None,
+        employee_review_reason: str | None = None,
         receipt_info: dict[str, Any] | None = None,
         ai_steps: list[str] | None = None,
     ) -> Iterator[Event]:
@@ -597,6 +641,7 @@ def make_raise_alert_node(
             ai_reviewed=ai_reviewed,
             ai_review_note=ai_review_note,
             review_reason=reason_line,
+            employee_review_reason=employee_review_reason or reason_line,
             ai_steps=steps,
             receipt_info=receipt_info,
             security_event=False,
@@ -707,6 +752,7 @@ def make_raise_security_alert_node(
             review_reason=(
                 f"Security alert: suspicious instructions detected in field(s): {fields_text}."
             ),
+            employee_review_reason="Sent to a manager for security review.",
             ai_steps=steps,
             receipt_info=receipt_info,
             security_event=True,
@@ -845,22 +891,11 @@ def record_decision(
             "Self-approval is not allowed: reviewer email matches submitter email."
         )
 
-    if human_decision.notes.strip():
-        reason = human_decision.notes.strip()
-    elif alert.security_event:
-        reason = (
-            f"Manager {human_decision.decision} following security escalation "
-            f"(fields: {', '.join(alert.security_report.matched_injection_fields) or 'unknown'}; "
-            f"rules: {', '.join(alert.security_report.matched_injection_rules)})."
-        )
-    elif not alert.ai_reviewed:
-        reason = (
-            f"Manager {human_decision.decision} manually "
-            f"({alert.ai_review_note or 'not reviewed by AI'})."
-        )
+    manager_notes = human_decision.notes.strip()
+    if manager_notes:
+        reason = manager_notes
     else:
-        risk_label = alert.risk_review.risk_level if alert.risk_review else "unscored"
-        reason = f"Manager {human_decision.decision} after {risk_label} risk review."
+        reason = f"Manager {human_decision.decision}."
 
     formatted_amount = format_amount(expense.amount, expense.currency)
     outcome = ApprovalOutcome(
@@ -869,6 +904,7 @@ def record_decision(
         reviewer=human_decision.reviewer,
         reviewer_email=human_decision.reviewer_email,
         reason=reason,
+        manager_notes=manager_notes,
         risk_review=alert.risk_review,
         ai_reviewed=alert.ai_reviewed,
         ai_review_note=alert.ai_review_note,

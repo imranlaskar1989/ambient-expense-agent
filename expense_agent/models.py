@@ -150,6 +150,7 @@ class ApprovalAlert(BaseModel):
     ai_reviewed: bool = True
     ai_review_note: str | None = None
     review_reason: str | None = None
+    employee_review_reason: str | None = None
     ai_steps: list[str] = Field(default_factory=list)
     receipt_info: dict[str, Any] | None = None
     security_event: bool = False
@@ -185,6 +186,7 @@ class ApprovalOutcome(BaseModel):
     reviewer: str
     reviewer_email: str = ""
     reason: str
+    manager_notes: str = ""
     risk_review: RiskReview | None = None
     ai_reviewed: bool = True
     ai_review_note: str | None = None
