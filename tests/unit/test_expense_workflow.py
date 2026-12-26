@@ -181,7 +181,7 @@ def test_prompt_injection_detector_checks_every_field() -> None:
 
 @pytest.mark.asyncio
 async def test_inr_under_2000_auto_approves_without_gemini() -> None:
-    """Clean INR claim under ₹2,000 auto-approves instantly with zero Gemini calls."""
+    """Clean INR claim under ₹2,000 (and within receipt-free limit) auto-approves instantly with zero Gemini calls."""
     gemini_calls: list[Any] = []
     runner = InMemoryRunner(app=default_expense_app)
     session = await runner.session_service.create_session(
@@ -190,7 +190,7 @@ async def test_inr_under_2000_auto_approves_without_gemini() -> None:
 
     claim = {
         "expense_id": "EXP-INR-SMALL",
-        "amount": 1450.00,
+        "amount": 450.00,
         "currency": "INR",
         "submitter": "ananya@example.com",
         "category": "meals",
@@ -215,7 +215,7 @@ async def test_inr_under_2000_auto_approves_without_gemini() -> None:
     outcome = _last_output(events)
     assert outcome["status"] == "auto_approved"
     assert outcome["expense"]["currency"] == "INR"
-    assert "₹1,450.00" in outcome["reason"]
+    assert "₹450.00" in outcome["reason"]
     assert "₹2,000.00" in outcome["reason"]
 
 
@@ -463,6 +463,13 @@ async def test_custom_threshold_from_config() -> None:
         "category": "travel",
         "description": "Train ticket",
         "date": "2026-12-20",
+        "_receipt_info": {
+            "receipt_id": "RCP-TEST",
+            "receipt_hash": "hash-custom-threshold",
+            "ai_checked": True,
+            "mismatches": [],
+            "security_alert": False,
+        },
     }
 
     with patch.object(Gemini, "generate_content_async", _fake_gemini_reply(calls=gemini_calls)):

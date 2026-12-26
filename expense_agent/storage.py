@@ -33,6 +33,7 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from google.adk.events.event import Event
 from google.adk.sessions.base_session_service import (
@@ -44,7 +45,81 @@ from google.adk.sessions.session import Session
 
 logger = logging.getLogger(__name__)
 
+IST = ZoneInfo("Asia/Kolkata")
 DEFAULT_DB_PATH = Path(os.getenv("EXPENSE_DB_PATH", "data/expenses.db"))
+
+
+def _parse_submission_ist_date(created_at: str | None) -> date | None:
+    """Converts an ISO-8601 UTC/offset timestamp string into its calendar date in IST."""
+    if not created_at:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(IST).date()
+    except ValueError:
+        return None
+
+
+def _normalize_shop_key(shop: str | None) -> str:
+    return " ".join((shop or "").strip().lower().split())
+
+
+def _compute_7_day_totals(
+    rows: list[dict[str, Any]],
+    *,
+    reference_bill_date: str,
+    reference_submission_date: date | None,
+    threshold: float,
+    exclude_expense_id: str | None,
+) -> dict[str, Any]:
+    """Computes 7-day rolling small-claim totals by BOTH bill date AND submission day."""
+    try:
+        ref_bill = date.fromisoformat(reference_bill_date.strip())
+    except ValueError:
+        ref_bill = None
+
+    ref_sub = reference_submission_date or datetime.now(IST).date()
+
+    bill_total = 0.0
+    bill_matches: list[dict[str, Any]] = []
+    sub_total = 0.0
+    sub_matches: list[dict[str, Any]] = []
+
+    for row in rows:
+        if exclude_expense_id and row.get("expense_id") == exclude_expense_id:
+            continue
+        if row.get("status") == "rejected":
+            continue
+        if str(row.get("currency", "")).upper() != "INR":
+            continue
+        amount = float(row.get("amount", 0.0))
+        if amount >= threshold:
+            continue
+
+        # 1) Count by bill date (7 inclusive days: within 6 days of claim bill date)
+        if ref_bill is not None:
+            try:
+                claim_bill_dt = date.fromisoformat(str(row.get("date") or ""))
+                if abs((ref_bill - claim_bill_dt).days) <= 6:
+                    bill_total += amount
+                    bill_matches.append(row)
+            except ValueError:
+                pass
+
+        # 2) Count by submission day (7 inclusive days ending on reference_submission_date)
+        sub_dt = _parse_submission_ist_date(row.get("created_at"))
+        if sub_dt is not None and abs((ref_sub - sub_dt).days) <= 6:
+            sub_total += amount
+            sub_matches.append(row)
+
+    return {
+        "bill_date_total": round(bill_total, 2),
+        "bill_date_claims": bill_matches,
+        "submission_date_total": round(sub_total, 2),
+        "submission_date_claims": sub_matches,
+    }
 
 
 class SqliteExpenseStore:
@@ -91,6 +166,7 @@ class SqliteExpenseStore:
                     risk_review TEXT,
                     security_report TEXT,
                     receipt_info TEXT,
+                    receipt_hash TEXT NOT NULL DEFAULT '',
                     ai_steps TEXT NOT NULL DEFAULT '[]',
                     interrupt_id TEXT,
                     call_id TEXT,
@@ -100,6 +176,15 @@ class SqliteExpenseStore:
                 )
                 """
             )
+            # Safe migration if upgrading an earlier local SQLite file.
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(expenses)").fetchall()
+            }
+            if "receipt_hash" not in cols:
+                conn.execute(
+                    "ALTER TABLE expenses ADD COLUMN receipt_hash TEXT NOT NULL DEFAULT ''"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_expenses_submitter_date ON expenses(submitter, date)"
             )
@@ -108,6 +193,9 @@ class SqliteExpenseStore:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_expenses_session_id ON expenses(session_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_expenses_receipt_hash ON expenses(receipt_hash)"
             )
 
     @staticmethod
@@ -139,6 +227,7 @@ class SqliteExpenseStore:
             "receipt_info": (
                 json.loads(row["receipt_info"]) if row["receipt_info"] else None
             ),
+            "receipt_hash": row["receipt_hash"] or "",
             "ai_steps": json.loads(row["ai_steps"] or "[]"),
             "interrupt_id": row["interrupt_id"],
             "call_id": row["call_id"],
@@ -163,10 +252,67 @@ class SqliteExpenseStore:
             ).fetchone()
             return self._row_to_dict(row) if row else None
 
+    def find_duplicate_bill(
+        self,
+        *,
+        submitter_email: str,
+        amount: float,
+        bill_date: str,
+        shop: str,
+        exclude_expense_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Finds an earlier non-rejected claim by the same person with the same amount, date, and shop."""
+        target_shop = _normalize_shop_key(shop)
+        rows = self.list_by_submitter(submitter_email, limit=500)
+        for row in rows:
+            if exclude_expense_id and row["expense_id"] == exclude_expense_id:
+                continue
+            if row["status"] == "rejected":
+                continue
+            if row["date"].strip() != bill_date.strip():
+                continue
+            if abs(float(row["amount"]) - float(amount)) > 0.01:
+                continue
+            if _normalize_shop_key(row.get("shop")) == target_shop:
+                return row
+        return None
+
+    def find_duplicate_receipt_hash(
+        self,
+        receipt_hash: str,
+        *,
+        exclude_expense_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Finds ANY earlier non-rejected claim from ANY user with the same receipt photo hash."""
+        cleaned = (receipt_hash or "").strip()
+        if not cleaned:
+            return None
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM expenses
+                WHERE receipt_hash = ? AND status != 'rejected'
+                ORDER BY created_at ASC
+                """,
+                (cleaned,),
+            ).fetchall()
+            for r in rows:
+                d = self._row_to_dict(r)
+                if exclude_expense_id and d["expense_id"] == exclude_expense_id:
+                    continue
+                return d
+        return None
+
     def save_claim(self, record: dict[str, Any]) -> None:
         now = datetime.now(UTC).isoformat()
         created_at = record.get("created_at") or now
         updated_at = record.get("updated_at") or now
+        receipt_info = record.get("receipt_info")
+        receipt_hash = record.get("receipt_hash") or (
+            receipt_info.get("receipt_hash", "")
+            if isinstance(receipt_info, dict)
+            else ""
+        )
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -175,8 +321,8 @@ class SqliteExpenseStore:
                     category, shop, description, date, status, reviewer, reviewer_email,
                     reason, ai_reviewed, ai_review_note, review_reason, security_event,
                     redacted_pii_categories, risk_review, security_report, receipt_info,
-                    ai_steps, interrupt_id, call_id, alert_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    receipt_hash, ai_steps, interrupt_id, call_id, alert_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(expense_id) DO UPDATE SET
                     status=excluded.status,
                     reviewer=excluded.reviewer,
@@ -190,6 +336,7 @@ class SqliteExpenseStore:
                     risk_review=excluded.risk_review,
                     security_report=excluded.security_report,
                     receipt_info=excluded.receipt_info,
+                    receipt_hash=excluded.receipt_hash,
                     ai_steps=excluded.ai_steps,
                     interrupt_id=excluded.interrupt_id,
                     call_id=excluded.call_id,
@@ -227,10 +374,11 @@ class SqliteExpenseStore:
                         else None
                     ),
                     (
-                        json.dumps(record["receipt_info"])
-                        if record.get("receipt_info") is not None
+                        json.dumps(receipt_info)
+                        if receipt_info is not None
                         else None
                     ),
+                    receipt_hash,
                     json.dumps(record.get("ai_steps") or []),
                     record.get("interrupt_id"),
                     record.get("call_id"),
@@ -284,38 +432,19 @@ class SqliteExpenseStore:
         submitter_email: str,
         *,
         reference_date: str,
+        submission_date: date | None = None,
         threshold: float = 2000.0,
         exclude_expense_id: str | None = None,
-    ) -> tuple[float, list[dict[str, Any]]]:
-        """Sums a submitter's non-rejected small (< threshold) INR claims within a 7-day window."""
-        try:
-            ref = date.fromisoformat(reference_date.strip())
-        except ValueError:
-            return 0.0, []
-
+    ) -> dict[str, Any]:
+        """Sums small (< threshold) INR claims within 7 days by BOTH bill date and submission day."""
         rows = self.list_by_submitter(submitter_email, limit=500)
-        total = 0.0
-        matching: list[dict[str, Any]] = []
-
-        for row in rows:
-            if exclude_expense_id and row["expense_id"] == exclude_expense_id:
-                continue
-            if row["status"] == "rejected":
-                continue
-            if str(row["currency"]).upper() != "INR":
-                continue
-            if float(row["amount"]) >= threshold:
-                continue
-            try:
-                claim_dt = date.fromisoformat(row["date"])
-            except ValueError:
-                continue
-            # 7-day rolling window (within 6 calendar days of the claim date = 7 inclusive days).
-            if abs((ref - claim_dt).days) <= 6:
-                total += float(row["amount"])
-                matching.append(row)
-
-        return round(total, 2), matching
+        return _compute_7_day_totals(
+            rows,
+            reference_bill_date=reference_date,
+            reference_submission_date=submission_date,
+            threshold=threshold,
+            exclude_expense_id=exclude_expense_id,
+        )
 
     def list_pending(self) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -439,7 +568,11 @@ class SqliteSessionService(BaseSessionService):
             if config.after_timestamp is not None:
                 events = [e for e in events if e.timestamp >= config.after_timestamp]
             if config.num_recent_events is not None:
-                events = events[-config.num_recent_events :] if config.num_recent_events > 0 else []
+                events = (
+                    events[-config.num_recent_events :]
+                    if config.num_recent_events > 0
+                    else []
+                )
             session = session.model_copy(update={"events": events})
         return session
 
@@ -496,10 +629,18 @@ class SqliteSessionService(BaseSessionService):
 class FirestoreExpenseStore:
     """Google Cloud Firestore Native mode store (fits Always Free Starter Tier: 1 GB + 50k reads/day)."""
 
-    def __init__(self, *, collection_name: str = "expenses") -> None:
-        from google.cloud import firestore  # lazy import (only needed on Firestore)
+    def __init__(
+        self,
+        *,
+        collection_name: str = "expenses",
+        client: Any | None = None,
+    ) -> None:
+        if client is not None:
+            self._client = client
+        else:
+            from google.cloud import firestore
 
-        self._client = firestore.Client()
+            self._client = firestore.Client()
         self._col = self._client.collection(collection_name)
 
     def get_by_expense_id(self, expense_id: str) -> dict[str, Any] | None:
@@ -512,9 +653,56 @@ class FirestoreExpenseStore:
             return d.to_dict()
         return None
 
+    def find_duplicate_bill(
+        self,
+        *,
+        submitter_email: str,
+        amount: float,
+        bill_date: str,
+        shop: str,
+        exclude_expense_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        target_shop = _normalize_shop_key(shop)
+        for row in self.list_by_submitter(submitter_email, limit=500):
+            if exclude_expense_id and row.get("expense_id") == exclude_expense_id:
+                continue
+            if row.get("status") == "rejected":
+                continue
+            if str(row.get("date") or "").strip() != bill_date.strip():
+                continue
+            if abs(float(row.get("amount", 0.0)) - float(amount)) > 0.01:
+                continue
+            if _normalize_shop_key(row.get("shop")) == target_shop:
+                return row
+        return None
+
+    def find_duplicate_receipt_hash(
+        self,
+        receipt_hash: str,
+        *,
+        exclude_expense_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        cleaned = (receipt_hash or "").strip()
+        if not cleaned:
+            return None
+        for d in self._col.where("receipt_hash", "==", cleaned).stream():
+            row = d.to_dict()
+            if row.get("status") == "rejected":
+                continue
+            if exclude_expense_id and row.get("expense_id") == exclude_expense_id:
+                continue
+            return row
+        return None
+
     def save_claim(self, record: dict[str, Any]) -> None:
         now = datetime.now(UTC).isoformat()
-        payload = {**record, "updated_at": now}
+        receipt_info = record.get("receipt_info")
+        receipt_hash = record.get("receipt_hash") or (
+            receipt_info.get("receipt_hash", "")
+            if isinstance(receipt_info, dict)
+            else ""
+        )
+        payload = {**record, "receipt_hash": receipt_hash, "updated_at": now}
         payload.setdefault("created_at", now)
         self._col.document(record["expense_id"]).set(payload, merge=True)
 
@@ -555,32 +743,18 @@ class FirestoreExpenseStore:
         submitter_email: str,
         *,
         reference_date: str,
+        submission_date: date | None = None,
         threshold: float = 2000.0,
         exclude_expense_id: str | None = None,
-    ) -> tuple[float, list[dict[str, Any]]]:
-        try:
-            ref = date.fromisoformat(reference_date.strip())
-        except ValueError:
-            return 0.0, []
-        total = 0.0
-        matching: list[dict[str, Any]] = []
-        for row in self.list_by_submitter(submitter_email, limit=500):
-            if exclude_expense_id and row.get("expense_id") == exclude_expense_id:
-                continue
-            if row.get("status") == "rejected":
-                continue
-            if str(row.get("currency", "")).upper() != "INR":
-                continue
-            if float(row.get("amount", 0.0)) >= threshold:
-                continue
-            try:
-                claim_dt = date.fromisoformat(str(row.get("date") or ""))
-            except ValueError:
-                continue
-            if abs((ref - claim_dt).days) <= 6:
-                total += float(row["amount"])
-                matching.append(row)
-        return round(total, 2), matching
+    ) -> dict[str, Any]:
+        rows = self.list_by_submitter(submitter_email, limit=500)
+        return _compute_7_day_totals(
+            rows,
+            reference_bill_date=reference_date,
+            reference_submission_date=submission_date,
+            threshold=threshold,
+            exclude_expense_id=exclude_expense_id,
+        )
 
     def list_pending(self) -> list[dict[str, Any]]:
         docs = self._col.where("status", "==", "pending_approval").stream()
@@ -597,7 +771,9 @@ class FirestoreExpenseStore:
         return items[:limit]
 
 
-def create_expense_store(db_path: str | Path | None = None) -> SqliteExpenseStore | FirestoreExpenseStore:
+def create_expense_store(
+    db_path: str | Path | None = None,
+) -> SqliteExpenseStore | FirestoreExpenseStore:
     """Creates the configured Starter-Tier expense store (SQLite by default, Firestore optional)."""
     backend = (os.getenv("EXPENSE_STORE_BACKEND") or "sqlite").strip().lower()
     if backend == "firestore" and db_path is None:

@@ -19,31 +19,47 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from google.adk.tools import ToolContext
+
 from .policy import lookup_policy_for_category
 
 
 def create_reviewer_tools(expense_store: Any | None = None) -> list[Callable[..., Any]]:
-    """Builds the two tools given to the AI risk reviewer."""
+    """Builds the two tools given to the AI risk reviewer.
+
+    Security:
+      ``get_submitter_recent_expenses`` NEVER accepts an email parameter from
+      the AI. It reads the verified submitter email strictly from ADK's
+      ``tool_context.state["expense"]["submitter"]`` so the model can only
+      ever look up claims belonging to the person who sent the current claim.
+    """
 
     def get_submitter_recent_expenses(
-        submitter_email: str,
         days: int = 30,
+        tool_context: ToolContext | None = None,
     ) -> dict[str, Any]:
-        """Looks up recent expense claims submitted by a specific employee.
+        """Looks up recent expense claims submitted by the person who sent this claim.
 
-        Use this tool to check for repeated claims, split bills, or frequent
-        spending patterns by the same person over the past ``days`` days.
+        The submitter's email is automatically loaded from the verified login
+        session—you only choose how many past days to look back.
 
         Args:
-            submitter_email: The employee's verified email address.
             days: Number of past days to look back (1 to 90, default 30).
         """
-        cleaned_email = (submitter_email or "").strip().lower()
+        expense_state = (
+            tool_context.state.get("expense")
+            if tool_context is not None and tool_context.state is not None
+            else None
+        ) or {}
+        cleaned_email = str(expense_state.get("submitter") or "").strip().lower()
+        current_expense_id = str(expense_state.get("expense_id") or "").strip() or None
+
         if not cleaned_email:
             return {
                 "found": False,
-                "message": "No submitter email was provided.",
+                "message": "Could not identify the claim's submitter from session state.",
                 "count": 0,
+                "total_inr": 0.0,
                 "claims": [],
             }
 
@@ -63,6 +79,7 @@ def create_reviewer_tools(expense_store: Any | None = None) -> list[Callable[...
             cleaned_email,
             days=lookback,
             limit=20,
+            exclude_expense_id=current_expense_id,
         )
         summaries = [
             {

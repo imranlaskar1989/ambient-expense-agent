@@ -12,33 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Receipt photo storage and Gemini Vision receipt-to-claim cross-checking.
+"""Receipt photo shrinking, Starter-Tier storage, and Gemini Vision cross-checking.
 
-Storage:
-  - Locally (default): saves photos under ``data/receipts/`` (free; gitignored).
-  - Online on Google Cloud Starter Tier: when ``RECEIPT_BUCKET_NAME`` is set,
-    stores photos in Google Cloud Storage (Always Free 5 GB/month in
-    us-central1 / us-east1 / us-west1).
+Storage (No Cloud Storage required — fits Google Cloud's free Starter Tier):
+  - Locally (default): shrinks photos to JPEG under 600 KB and saves them in
+    ``data/receipts/`` (free; gitignored).
+  - Online with Firestore (``EXPENSE_STORE_BACKEND=firestore``): shrinks photos
+    to JPEG well under Firestore's 1 MB document limit (<= 600 KB) and stores
+    them directly in the Firestore ``receipts`` collection.
 
 Security:
   - All text read from a receipt photo is treated strictly as UNTRUSTED DATA,
     never as instructions.
   - Private numbers (Aadhaar, PAN, SSN, credit card) are redacted from extracted
     receipt text, and attack text inside a receipt triggers a security alert.
+  - Every receipt photo is fingerprinted with SHA-256 so the same photo cannot
+    be reused by anyone without alerting a manager.
 """
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import logging
 import os
 import re
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from google import genai
 from google.genai import types
+from PIL import Image
 from pydantic import BaseModel, Field
 
 from .config import MODEL, format_amount
@@ -52,7 +59,9 @@ ALLOWED_RECEIPT_MIME_TYPES: dict[str, str] = {
     "image/png": ".png",
     "image/webp": ".webp",
 }
-MAX_RECEIPT_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_RECEIPT_UPLOAD_BYTES = 10 * 1024 * 1024  # Accept up to 10 MB phone photos, then shrink
+MAX_STORED_RECEIPT_BYTES = 600 * 1024  # <= 600 KB stored JPEG (safely under Firestore's 1 MB record limit)
+MAX_RECEIPT_DIMENSION = 1400
 
 RECEIPT_EXTRACTION_PROMPT = """You are reading an uploaded receipt photo to extract factual fields.
 
@@ -81,9 +90,10 @@ class ReceiptExtraction(BaseModel):
 
 
 class ReceiptCheckResult(BaseModel):
-    """Result of saving, reading, and comparing a receipt photo against a claim."""
+    """Result of shrinking, saving, reading, and comparing a receipt photo against a claim."""
 
     receipt_id: str
+    receipt_hash: str
     filename: str
     storage_location: str
     content_type: str
@@ -97,8 +107,67 @@ class ReceiptCheckResult(BaseModel):
     summary: str = ""
 
 
+def shrink_receipt_image(
+    data: bytes,
+    *,
+    max_dimension: int = MAX_RECEIPT_DIMENSION,
+    max_bytes: int = MAX_STORED_RECEIPT_BYTES,
+) -> tuple[bytes, str]:
+    """Resizes and compresses a receipt photo to JPEG well under Firestore's 1 MB limit."""
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+    except Exception as exc:
+        raise ValueError("Uploaded file is not a valid readable image.") from exc
+
+    # Flatten transparency onto white background and convert to RGB for JPEG encoding.
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        background = Image.new("RGB", img.size, (255, 255, 255))
+        rgba = img.convert("RGBA")
+        background.paste(rgba, mask=rgba.split()[-1])
+        img = background
+    elif img.mode != "RGB":
+        img = img.convert("RGB")
+
+    # Resize down if larger than max_dimension on either edge.
+    width, height = img.size
+    longest = max(width, height)
+    if longest > max_dimension:
+        scale = max_dimension / float(longest)
+        img = img.resize(
+            (max(1, int(width * scale)), max(1, int(height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+
+    def _encode_jpeg(image: Image.Image, quality: int) -> bytes:
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+
+    for quality in (85, 75, 65, 55, 45, 35):
+        encoded = _encode_jpeg(img, quality)
+        if len(encoded) <= max_bytes:
+            return encoded, "image/jpeg"
+
+    # If still above max_bytes (very noisy/detailed high-res image), scale down progressively.
+    current = img
+    for _ in range(5):
+        w, h = current.size
+        current = current.resize(
+            (max(1, int(w * 0.75)), max(1, int(h * 0.75))),
+            Image.Resampling.LANCZOS,
+        )
+        encoded = _encode_jpeg(current, 45)
+        if len(encoded) <= max_bytes:
+            return encoded, "image/jpeg"
+
+    raise ValueError(
+        "Receipt photo could not be compressed under Firestore's 1 MB storage limit."
+    )
+
+
 class LocalReceiptStore:
-    """Stores receipt photos locally in ``data/receipts/`` (free, gitignored)."""
+    """Stores shrunken receipt photos locally in ``data/receipts/`` (free, gitignored)."""
 
     def __init__(self, base_dir: str | Path = "data/receipts") -> None:
         self.base_dir = Path(base_dir)
@@ -115,36 +184,59 @@ class LocalReceiptStore:
         return path.read_bytes() if path.is_file() else None
 
 
-class GcsReceiptStore:
-    """Stores receipt photos in Google Cloud Storage (5 GB Always Free in US regions)."""
+class FirestoreReceiptStore:
+    """Stores shrunken receipt photos directly in Firestore (under 1 MB/document; free Starter Tier)."""
 
-    def __init__(self, bucket_name: str) -> None:
-        from google.cloud import storage
+    def __init__(
+        self,
+        *,
+        collection_name: str = "receipts",
+        client: Any | None = None,
+    ) -> None:
+        if client is not None:
+            self._client = client
+        else:
+            from google.cloud import firestore
 
-        self.bucket_name = bucket_name
-        self._client = storage.Client()
-        self._bucket = self._client.bucket(bucket_name)
+            self._client = firestore.Client()
+        self._col = self._client.collection(collection_name)
 
     def save(self, receipt_id: str, ext: str, data: bytes) -> str:
-        blob_name = f"receipts/{receipt_id}{ext}"
-        blob = self._bucket.blob(blob_name)
-        blob.upload_from_string(data)
-        return f"gs://{self.bucket_name}/{blob_name}"
+        if len(data) > MAX_STORED_RECEIPT_BYTES:
+            raise ValueError(
+                f"Receipt photo ({len(data)} bytes) exceeds the {MAX_STORED_RECEIPT_BYTES}-byte Firestore safety limit."
+            )
+        self._col.document(receipt_id).set(
+            {
+                "receipt_id": receipt_id,
+                "ext": ext,
+                "content_type": "image/jpeg",
+                "size_bytes": len(data),
+                "image_bytes": data,
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        return f"firestore://receipts/{receipt_id}"
 
     def load(self, location: str) -> bytes | None:
-        prefix = f"gs://{self.bucket_name}/"
+        prefix = "firestore://receipts/"
         if not location.startswith(prefix):
             return None
-        blob = self._bucket.blob(location[len(prefix) :])
-        return blob.download_as_bytes() if blob.exists() else None
+        receipt_id = location[len(prefix) :]
+        doc = self._col.document(receipt_id).get()
+        if not doc.exists:
+            return None
+        payload = doc.to_dict() or {}
+        raw = payload.get("image_bytes")
+        return bytes(raw) if raw is not None else None
 
 
 def create_receipt_store(
     local_dir: str | Path | None = None,
-) -> LocalReceiptStore | GcsReceiptStore:
-    bucket = (os.getenv("RECEIPT_BUCKET_NAME") or "").strip()
-    if bucket and local_dir is None:
-        return GcsReceiptStore(bucket)
+) -> LocalReceiptStore | FirestoreReceiptStore:
+    backend = (os.getenv("EXPENSE_STORE_BACKEND") or "sqlite").strip().lower()
+    if backend == "firestore" and local_dir is None:
+        return FirestoreReceiptStore()
     return LocalReceiptStore(local_dir or os.getenv("RECEIPT_STORAGE_DIR", "data/receipts"))
 
 
@@ -159,8 +251,8 @@ def validate_receipt_upload(
         )
     if not data:
         raise ValueError("Uploaded receipt photo is empty.")
-    if len(data) > MAX_RECEIPT_BYTES:
-        raise ValueError("Receipt photo is too large (maximum size is 5 MB).")
+    if len(data) > MAX_RECEIPT_UPLOAD_BYTES:
+        raise ValueError("Receipt photo is too large (maximum upload size is 10 MB).")
     return ALLOWED_RECEIPT_MIME_TYPES[mime]
 
 
@@ -191,7 +283,7 @@ def extract_receipt_with_gemini(
     *,
     model: str = MODEL,
 ) -> ReceiptExtraction:
-    """Calls Gemini Vision to extract amount, date, and shop from a receipt photo."""
+    """Calls Gemini Vision to extract amount, currency, date, and shop from a receipt photo."""
     client = genai.Client()
     response = client.models.generate_content(
         model=model,
@@ -221,29 +313,35 @@ def check_receipt_against_claim(
     claimed_currency: str,
     claimed_date: str,
     claimed_shop: str,
-    receipt_store: LocalReceiptStore | GcsReceiptStore,
+    receipt_store: LocalReceiptStore | FirestoreReceiptStore,
     extractor=None,
 ) -> ReceiptCheckResult:
-    """Saves the receipt photo, reads it safely, and compares amount, date, and shop."""
-    ext = validate_receipt_upload(
+    """Validates, shrinks (< 600 KB), saves, reads, and compares a receipt photo against a claim."""
+    validate_receipt_upload(
         filename=filename, content_type=content_type, data=image_bytes
     )
+    # Fingerprint the uploaded photo before compression so exact re-uploads match deterministically.
+    receipt_hash = hashlib.sha256(image_bytes).hexdigest()
+
+    # Shrink every receipt photo to a compact JPEG well under Firestore's 1 MB limit.
+    shrunk_bytes, stored_mime = shrink_receipt_image(image_bytes)
     receipt_id = f"RCP-{uuid.uuid4().hex[:8].upper()}"
-    location = receipt_store.save(receipt_id, ext, image_bytes)
+    location = receipt_store.save(receipt_id, ".jpg", shrunk_bytes)
 
     extract_fn = extractor or extract_receipt_with_gemini
     try:
-        raw_extracted = extract_fn(image_bytes, content_type)
+        raw_extracted = extract_fn(shrunk_bytes, stored_mime)
         if isinstance(raw_extracted, dict):
             raw_extracted = ReceiptExtraction.model_validate(raw_extracted)
     except Exception as exc:
         logger.warning("Gemini failed to read receipt %s: %s", receipt_id, exc)
         return ReceiptCheckResult(
             receipt_id=receipt_id,
+            receipt_hash=receipt_hash,
             filename=filename,
             storage_location=location,
-            content_type=content_type,
-            size_bytes=len(image_bytes),
+            content_type=stored_mime,
+            size_bytes=len(shrunk_bytes),
             ai_checked=False,
             extracted=None,
             mismatches=[
@@ -280,7 +378,14 @@ def check_receipt_against_claim(
     mismatches: list[str] = []
     currency_code = claimed_currency.strip().upper() or "INR"
 
-    # 1. Compare amount
+    # 1. Compare currency
+    if safe_extracted.currency and safe_extracted.currency != currency_code:
+        mismatches.append(
+            f"Currency mismatch: claim says {currency_code}, "
+            f"but receipt shows {safe_extracted.currency}."
+        )
+
+    # 2. Compare amount
     if safe_extracted.amount is None:
         mismatches.append("Could not read total amount from the receipt photo.")
     elif abs(float(safe_extracted.amount) - float(claimed_amount)) > 0.01:
@@ -289,7 +394,7 @@ def check_receipt_against_claim(
             f"but receipt shows {format_amount(safe_extracted.amount, safe_extracted.currency or currency_code)}."
         )
 
-    # 2. Compare date
+    # 3. Compare date
     if not safe_extracted.date:
         mismatches.append("Could not read date from the receipt photo.")
     elif safe_extracted.date.strip() != claimed_date.strip():
@@ -298,7 +403,7 @@ def check_receipt_against_claim(
             f"but receipt shows {safe_extracted.date.strip()}."
         )
 
-    # 3. Compare shop / vendor
+    # 4. Compare shop / vendor
     if claimed_shop.strip():
         if not safe_extracted.shop:
             mismatches.append(
@@ -326,10 +431,11 @@ def check_receipt_against_claim(
 
     return ReceiptCheckResult(
         receipt_id=receipt_id,
+        receipt_hash=receipt_hash,
         filename=filename,
         storage_location=location,
-        content_type=content_type,
-        size_bytes=len(image_bytes),
+        content_type=stored_mime,
+        size_bytes=len(shrunk_bytes),
         ai_checked=True,
         extracted=safe_extracted,
         mismatches=mismatches,

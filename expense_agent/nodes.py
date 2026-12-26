@@ -27,7 +27,7 @@ import binascii
 import json
 import logging
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from google.adk.agents.context import Context
@@ -44,12 +44,16 @@ from .models import (
     HumanDecision,
     RiskReview,
     SecurityReport,
+    current_ist_date,
     validate_expense_date,
 )
+from .policy import lookup_policy_for_category
 from .security import (
     detect_prompt_injection_in_payload,
     sanitize_expense_dict,
 )
+
+MAX_BILL_AGE_DAYS = 60
 
 logger = logging.getLogger(__name__)
 
@@ -251,13 +255,65 @@ def make_threshold_router(
         receipt_info: dict[str, Any] | None = None,
         ai_steps: list[str] | None = None,
     ) -> Event:
-        """Node 2: Enforce receipt match, INR currency, ₹2,000 limit, and 7-day rolling limit in Python."""
+        """Node 2: Enforce all deterministic money & policy rules in Python (no LLM).
+
+        Routes to manager review when ANY of these hold:
+          1. Reused receipt photo (same photo hash from anyone).
+          2. Duplicate bill (same person, amount, date, and shop).
+          3. Receipt mismatch (amount, currency, date, shop) or unreadable receipt.
+          4. Foreign currency (not INR), whatever the amount.
+          5. Bill older than 60 days.
+          6. Missing receipt when policy.py requires one for that category.
+          7. Single INR claim >= ₹2,000.
+          8. Small INR claims adding up to > ₹2,000 within 7 days (by bill date OR submission day).
+        """
         expense_dict = node_input.model_dump()
         steps = list(ai_steps or [])
         currency = node_input.currency.upper()
         default_currency = config.default_currency.upper()
 
-        # 1. Receipt mismatch or unreadable receipt ALWAYS goes to a manager.
+        # 1. Reused receipt photo from ANYONE -> send to manager.
+        if expense_store is not None and isinstance(receipt_info, dict):
+            r_hash = str(receipt_info.get("receipt_hash") or "").strip()
+            if r_hash:
+                dup_photo = expense_store.find_duplicate_receipt_hash(
+                    r_hash, exclude_expense_id=node_input.expense_id
+                )
+                if dup_photo is not None:
+                    reason = (
+                        f"Reused receipt photo: this exact receipt photo was already used on "
+                        f"claim {dup_photo['expense_id']} (submitted by {dup_photo['submitter']})."
+                    )
+                    steps.append(f"Duplicate photo check: {reason}")
+                    return Event(
+                        output=expense_dict,
+                        route="needs_review",
+                        state={"review_reason": reason, "ai_steps": steps},
+                    )
+
+        # 2. Same bill sent twice (same person, amount, date, and shop) -> send to manager.
+        if expense_store is not None:
+            dup_bill = expense_store.find_duplicate_bill(
+                submitter_email=node_input.submitter,
+                amount=node_input.amount,
+                bill_date=node_input.date,
+                shop=node_input.shop,
+                exclude_expense_id=node_input.expense_id,
+            )
+            if dup_bill is not None:
+                shop_label = node_input.shop or "same vendor"
+                reason = (
+                    f"Possible duplicate bill: matches your earlier claim {dup_bill['expense_id']} "
+                    f"for {format_amount(node_input.amount, currency)} on {node_input.date} ({shop_label})."
+                )
+                steps.append(f"Duplicate bill check: {reason}")
+                return Event(
+                    output=expense_dict,
+                    route="needs_review",
+                    state={"review_reason": reason, "ai_steps": steps},
+                )
+
+        # 3. Receipt mismatch (amount, currency, date, shop) or unreadable receipt -> send to manager.
         if isinstance(receipt_info, dict):
             mismatches = receipt_info.get("mismatches") or []
             if mismatches or not receipt_info.get("ai_checked", True):
@@ -269,33 +325,85 @@ def make_threshold_router(
                 return Event(
                     output=expense_dict,
                     route="needs_review",
-                    state={
-                        "review_reason": reason,
-                        "ai_steps": steps,
-                    },
+                    state={"review_reason": reason, "ai_steps": steps},
                 )
 
-        # 2. Any non-INR claim must go to a manager regardless of amount.
+        # 4. Any non-INR claim must go to a manager regardless of amount.
         if currency != default_currency:
             reason = (
                 f"Non-{default_currency} currency ({currency}) requires manager review "
                 "regardless of amount."
             )
-            steps.append(f"Policy check: currency is {currency} (not INR), so routed to manager review.")
+            steps.append(
+                f"Policy check: currency is {currency} (not INR), so routed to manager review."
+            )
             return Event(
                 output=expense_dict,
                 route="needs_review",
                 state={"review_reason": reason, "ai_steps": steps},
             )
 
-        # 3. Single claim meeting or exceeding the ₹2,000 limit goes to a manager.
+        # 5. Bill older than 60 days -> send to manager.
+        try:
+            bill_dt = date.fromisoformat(node_input.date.strip())
+            age_days = (current_ist_date() - bill_dt).days
+            if age_days > MAX_BILL_AGE_DAYS:
+                reason = (
+                    f"Old bill: expense date {node_input.date} is {age_days} days old "
+                    f"(older than the {MAX_BILL_AGE_DAYS}-day limit)."
+                )
+                steps.append(f"Bill age check: {reason}")
+                return Event(
+                    output=expense_dict,
+                    route="needs_review",
+                    state={"review_reason": reason, "ai_steps": steps},
+                )
+        except ValueError:
+            pass
+
+        # 6. Missing receipt when policy.py says this category requires one -> send to manager.
+        if receipt_info is None:
+            cat_policy = lookup_policy_for_category(node_input.category)
+            policy_section = (
+                cat_policy
+                if cat_policy.get("found")
+                else (cat_policy.get("fallback_policy") or {})
+            )
+            req_above = policy_section.get("receipt_required_above_inr")
+            cat_label = policy_section.get("label") or node_input.category
+            if req_above is not None:
+                req_limit = float(req_above)
+                if req_limit == 0.0:
+                    reason = (
+                        f"Missing receipt: {cat_label} claims always require a receipt photo."
+                    )
+                    steps.append(f"Receipt policy check: {reason}")
+                    return Event(
+                        output=expense_dict,
+                        route="needs_review",
+                        state={"review_reason": reason, "ai_steps": steps},
+                    )
+                if node_input.amount > req_limit:
+                    reason = (
+                        f"Missing receipt: {cat_label} claims above "
+                        f"{format_amount(req_limit, default_currency)} require a receipt photo."
+                    )
+                    steps.append(f"Receipt policy check: {reason}")
+                    return Event(
+                        output=expense_dict,
+                        route="needs_review",
+                        state={"review_reason": reason, "ai_steps": steps},
+                    )
+
+        # 7. Single claim meeting or exceeding the ₹2,000 limit goes to a manager.
         if node_input.amount >= config.auto_approve_threshold:
             reason = (
                 f"Amount {format_amount(node_input.amount, currency)} meets or exceeds the "
                 f"{format_amount(config.auto_approve_threshold, default_currency)} auto-approval limit."
             )
             steps.append(
-                f"Policy check: amount {format_amount(node_input.amount, currency)} is at or above the {format_amount(config.auto_approve_threshold, default_currency)} limit; sent to AI and manager review."
+                f"Policy check: amount {format_amount(node_input.amount, currency)} is at or above the "
+                f"{format_amount(config.auto_approve_threshold, default_currency)} limit; sent to AI and manager review."
             )
             return Event(
                 output=expense_dict,
@@ -303,26 +411,42 @@ def make_threshold_router(
                 state={"review_reason": reason, "ai_steps": steps},
             )
 
-        # 4. 7-day rolling small-claim limit: if this person's small claims add up
-        #    to MORE than ₹2,000 within 7 days, send to a manager.
+        # 8. 7-day rolling small-claim limit (by BOTH bill date AND submission day).
         if expense_store is not None:
-            prior_total, prior_claims = expense_store.sum_small_inr_claims_within_7_days(
+            totals = expense_store.sum_small_inr_claims_within_7_days(
                 node_input.submitter,
                 reference_date=node_input.date,
+                submission_date=current_ist_date(),
                 threshold=config.auto_approve_threshold,
                 exclude_expense_id=node_input.expense_id,
             )
-            combined_total = round(prior_total + node_input.amount, 2)
-            if combined_total > config.auto_approve_threshold:
+            bill_combined = round(totals["bill_date_total"] + node_input.amount, 2)
+            sub_combined = round(totals["submission_date_total"] + node_input.amount, 2)
+
+            if bill_combined > config.auto_approve_threshold:
                 reason = (
-                    f"7-day small-claim total is {format_amount(combined_total, default_currency)} "
-                    f"({format_amount(prior_total, default_currency)} from {len(prior_claims)} earlier claim(s) "
-                    f"+ {format_amount(node_input.amount, default_currency)} this claim), "
+                    f"7-day small-claim total by bill date is {format_amount(bill_combined, default_currency)} "
+                    f"({format_amount(totals['bill_date_total'], default_currency)} from "
+                    f"{len(totals['bill_date_claims'])} earlier claim(s) + "
+                    f"{format_amount(node_input.amount, default_currency)} this claim), "
                     f"exceeding the {format_amount(config.auto_approve_threshold, default_currency)} 7-day limit."
                 )
-                steps.append(
-                    f"7-day rolling check: small claims add up to {format_amount(combined_total, default_currency)} within 7 days (over {format_amount(config.auto_approve_threshold, default_currency)}); sent to manager review."
+                steps.append(f"7-day rolling check (bill date): {reason}")
+                return Event(
+                    output=expense_dict,
+                    route="needs_review",
+                    state={"review_reason": reason, "ai_steps": steps},
                 )
+
+            if sub_combined > config.auto_approve_threshold:
+                reason = (
+                    f"7-day small-claim total by submission day is {format_amount(sub_combined, default_currency)} "
+                    f"({format_amount(totals['submission_date_total'], default_currency)} from "
+                    f"{len(totals['submission_date_claims'])} earlier claim(s) + "
+                    f"{format_amount(node_input.amount, default_currency)} this claim), "
+                    f"exceeding the {format_amount(config.auto_approve_threshold, default_currency)} 7-day limit."
+                )
+                steps.append(f"7-day rolling check (submission day): {reason}")
                 return Event(
                     output=expense_dict,
                     route="needs_review",

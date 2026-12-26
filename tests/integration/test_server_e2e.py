@@ -175,13 +175,13 @@ def test_live_server_disables_adk_routes_and_runs_in_process_workflow(
         )
         assert r.status_code == 404, f"Expected 404 on {method} {path}, got {r.status_code}"
 
-    # Employee submits a real under-limit INR claim through the live server's in-process runner.
+    # Employee submits a real under-limit INR claim (<= ₹500, no receipt required) through the live server.
     sub = http.post(
         f"{BASE_URL}/api/expenses",
         cookies={"expense_session": emp_cookie},
         json={
-            "expense_id": "EXP-LIVE-1100",
-            "amount": 1100.0,
+            "expense_id": "EXP-LIVE-450",
+            "amount": 450.0,
             "currency": "INR",
             "category": "office_supplies",
             "description": "Printer paper and sticky notes",
