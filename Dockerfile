@@ -29,6 +29,9 @@ COPY ./main.py ./main.py
 
 RUN uv sync --frozen
 
+# The app runs as "appuser", who must be able to save claims and photos here.
+RUN mkdir -p /code/data && chown appuser /code/data
+
 ENV PATH="/code/.venv/bin:$PATH"
 
 ARG AGENT_VERSION=0.0.0
