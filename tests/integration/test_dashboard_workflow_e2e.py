@@ -34,6 +34,7 @@ from google.genai import types
 from app.fast_api_app import create_app
 from expense_agent.auth import AuthError
 from expense_agent.models import current_ist_date
+from made_up_dates import days_ago
 
 
 def _fake_gemini_json(
@@ -160,7 +161,7 @@ def test_real_dashboard_to_real_workflow_approve_and_reject(unified_env) -> None
                 "currency": "INR",
                 "category": "travel",
                 "description": "Bengaluru to Pune return flight for client demo",
-                "date": "2026-12-20",
+                "date": days_ago(7),
                 # Attempt to spoof submitter in form body — must be ignored!
                 "submitter": "rohan@example.com",
             },
@@ -180,7 +181,7 @@ def test_real_dashboard_to_real_workflow_approve_and_reject(unified_env) -> None
                 "currency": "INR",
                 "category": "meals",
                 "description": "Weekend resort dinner",
-                "date": "2026-12-21",
+                "date": days_ago(6),
             },
         )
         assert sub2.status_code == 200
@@ -275,7 +276,7 @@ def test_self_approval_checked_strictly_by_email_not_by_name(unified_env) -> Non
                 "currency": "INR",
                 "category": "lodging",
                 "description": "Hotel in Mumbai for partner summit",
-                "date": "2026-12-20",
+                "date": days_ago(7),
             },
         ).json()
 
@@ -289,7 +290,7 @@ def test_self_approval_checked_strictly_by_email_not_by_name(unified_env) -> Non
                 "currency": "INR",
                 "category": "equipment",
                 "description": "External monitor stand",
-                "date": "2026-12-20",
+                "date": days_ago(7),
             },
         ).json()
 
@@ -354,7 +355,7 @@ async def test_private_numbers_removed_before_entering_workflow_session_and_logs
                     f"Flight booking Aadhaar {raw_aadhaar}, card {raw_card}, "
                     f"and SSN {raw_ssn} for ID check"
                 ),
-                "date": "2026-12-20",
+                "date": days_ago(7),
             },
         )
 
@@ -397,7 +398,7 @@ def test_gemini_failure_reaches_manager_dashboard_marked_not_reviewed_by_ai(
                 "currency": "INR",
                 "category": "equipment",
                 "description": "Ergonomic keyboard and mouse",
-                "date": "2026-12-20",
+                "date": days_ago(7),
             },
         )
 
@@ -447,7 +448,7 @@ def test_non_inr_small_claim_and_invalid_future_dates_through_real_api(
                 "currency": "USD",
                 "category": "software",
                 "description": "Cloud DNS fee",
-                "date": "2026-12-20",
+                "date": days_ago(7),
             },
         )
     assert fx_resp.status_code == 200
@@ -524,7 +525,7 @@ def test_cookie_login_flow_end_to_end(unified_env) -> None:
             "currency": "INR",
             "category": "office_supplies",
             "description": "Notebooks and whiteboard markers",
-            "date": "2026-12-20",
+            "date": days_ago(7),
         },
     )
     assert claim_resp.status_code == 200
@@ -553,7 +554,7 @@ def test_numeric_aadhaar_like_manager_email_is_never_altered_and_cannot_self_app
                 "currency": "INR",
                 "category": "travel",
                 "description": "Return low-cost flight Agartala to Kolkata",
-                "date": "2026-12-20",
+                "date": days_ago(7),
             },
         )
 

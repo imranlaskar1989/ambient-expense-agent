@@ -62,7 +62,7 @@ select = [
 ignore = ["E501", "C901", "B006"] # ignore line too long, too complex
 
 [tool.ruff.lint.isort]
-known-first-party = ["app", "expense_agent"]
+known-first-party = ["app", "expense_agent", "made_up_dates"]
 
 [tool.ty]
 # ty is Astral's Rust-based type checker (same team as ruff/uv)
@@ -96,7 +96,7 @@ build-backend = "hatchling.build"
 
 
 [tool.pytest.ini_options]
-pythonpath = "."
+pythonpath = [".", "tests"]
 asyncio_default_fixture_loop_scope = "session"
 
 [tool.hatch.build.targets.wheel]
