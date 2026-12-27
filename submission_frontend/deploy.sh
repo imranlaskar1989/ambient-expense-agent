@@ -72,9 +72,12 @@ yaml_single_quote() {
 } > "${ENV_FILE}"
 
 echo "Deploying unified ${SERVICE_NAME} to Cloud Run (project=${PROJECT_ID}, region=${REGION}, backend=${EXPENSE_STORE_BACKEND})..."
+# --max-instances 1: the checks for "sent twice at the same moment" live in the
+# memory of one running copy of the app. It also puts a ceiling on the cost.
 gcloud run deploy "${SERVICE_NAME}" \
   --source "${ROOT_DIR}" \
   --project "${PROJECT_ID}" \
   --region "${REGION}" \
+  --max-instances 1 \
   --allow-unauthenticated \
   --env-vars-file "${ENV_FILE}"

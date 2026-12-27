@@ -37,6 +37,7 @@ import requests
 from requests.exceptions import RequestException
 
 from expense_agent.auth import AuthenticatedUser, create_session_cookie_value
+from made_up_dates import days_ago
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -185,7 +186,7 @@ def test_live_server_disables_adk_routes_and_runs_in_process_workflow(
             "currency": "INR",
             "category": "office_supplies",
             "description": "Printer paper and sticky notes",
-            "date": "2026-12-20",
+            "date": days_ago(7),
         },
         timeout=10,
     )

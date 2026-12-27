@@ -23,6 +23,7 @@ if str(FRONTEND_DIR) not in sys.path:
 
 import main  # noqa: E402
 from expense_agent.auth import AuthError  # noqa: E402
+from made_up_dates import days_ago  # noqa: E402
 
 
 def _make_verifier() -> Any:
@@ -104,7 +105,7 @@ def test_real_workflow_pause_and_resume_via_submission_frontend_entrypoint(
                 "currency": "INR",
                 "category": "travel",
                 "description": "Train ticket Bengaluru to Chennai",
-                "date": "2026-12-20",
+                "date": days_ago(7),
             },
         )
     assert submitted.status_code == 200

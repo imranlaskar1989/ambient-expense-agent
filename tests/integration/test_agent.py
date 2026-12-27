@@ -24,6 +24,7 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
 from app.agent import root_agent
+from made_up_dates import days_ago
 
 
 def test_agent_stream_with_made_up_inr_claim() -> None:
@@ -44,7 +45,7 @@ def test_agent_stream_with_made_up_inr_claim() -> None:
             "submitter": "ananya@example.com",
             "category": "meals",
             "description": "Team snacks in Bengaluru",
-            "date": "2026-12-20",
+            "date": days_ago(7),
         }
     }
     message = types.Content(

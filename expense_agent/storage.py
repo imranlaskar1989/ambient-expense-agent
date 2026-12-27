@@ -43,6 +43,8 @@ from google.adk.sessions.base_session_service import (
 )
 from google.adk.sessions.session import Session
 
+from .shops import could_be_same_shop
+
 logger = logging.getLogger(__name__)
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -62,8 +64,8 @@ def _parse_submission_ist_date(created_at: str | None) -> date | None:
         return None
 
 
-def _normalize_shop_key(shop: str | None) -> str:
-    return " ".join((shop or "").strip().lower().split())
+class ClaimAlreadyExistsError(Exception):
+    """A new claim used an ID that is already saved. The saved claim is left alone."""
 
 
 def _compute_7_day_totals(
@@ -120,6 +122,31 @@ def _compute_7_day_totals(
         "submission_date_total": round(sub_total, 2),
         "submission_date_claims": sub_matches,
     }
+
+
+_UPDATE_SAVED_CLAIM_SQL = """
+    ON CONFLICT(expense_id) DO UPDATE SET
+        status=excluded.status,
+        reviewer=excluded.reviewer,
+        reviewer_email=excluded.reviewer_email,
+        reason=excluded.reason,
+        manager_notes=excluded.manager_notes,
+        ai_reviewed=excluded.ai_reviewed,
+        ai_review_note=excluded.ai_review_note,
+        review_reason=excluded.review_reason,
+        employee_review_reason=excluded.employee_review_reason,
+        security_event=excluded.security_event,
+        redacted_pii_categories=excluded.redacted_pii_categories,
+        risk_review=excluded.risk_review,
+        security_report=excluded.security_report,
+        receipt_info=excluded.receipt_info,
+        receipt_hash=excluded.receipt_hash,
+        ai_steps=excluded.ai_steps,
+        interrupt_id=excluded.interrupt_id,
+        call_id=excluded.call_id,
+        alert_id=excluded.alert_id,
+        updated_at=excluded.updated_at
+"""
 
 
 class SqliteExpenseStore:
@@ -274,8 +301,7 @@ class SqliteExpenseStore:
         exclude_expense_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Finds an earlier claim (including rejected ones) by the same person with the same amount, date, and shop."""
-        target_shop = _normalize_shop_key(shop)
-        rows = self.list_by_submitter(submitter_email, limit=500)
+        rows = self.list_by_submitter(submitter_email, limit=None)
         matches: list[dict[str, Any]] = []
         for row in rows:
             if exclude_expense_id and row["expense_id"] == exclude_expense_id:
@@ -284,7 +310,7 @@ class SqliteExpenseStore:
                 continue
             if abs(float(row["amount"]) - float(amount)) > 0.01:
                 continue
-            if _normalize_shop_key(row.get("shop")) == target_shop:
+            if could_be_same_shop(row.get("shop"), shop):
                 matches.append(row)
         if not matches:
             return None
@@ -325,10 +351,28 @@ class SqliteExpenseStore:
                 return match
         return matches[0]
 
+    def create_claim(self, record: dict[str, Any]) -> None:
+        """Adds a NEW claim. Never changes a claim that is already saved.
+
+        Without this rule, a second claim that ends up with the same ID could
+        turn someone's waiting claim into an approved one.
+        """
+        try:
+            self._write_claim(record, update_existing=False)
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+                raise ClaimAlreadyExistsError(record["expense_id"]) from exc
+            raise
+
     def save_claim(self, record: dict[str, Any]) -> None:
+        """Saves the latest state of a claim (for example, a manager's decision)."""
+        self._write_claim(record, update_existing=True)
+
+    def _write_claim(self, record: dict[str, Any], *, update_existing: bool) -> None:
         now = datetime.now(UTC).isoformat()
         created_at = record.get("created_at") or now
-        updated_at = record.get("updated_at") or now
+        # Always "now": this is the time the manager's list shows for a decision.
+        updated_at = now
         receipt_info = record.get("receipt_info")
         receipt_hash = record.get("receipt_hash") or (
             receipt_info.get("receipt_hash", "")
@@ -346,28 +390,8 @@ class SqliteExpenseStore:
                     redacted_pii_categories, risk_review, security_report, receipt_info,
                     receipt_hash, ai_steps, interrupt_id, call_id, alert_id, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(expense_id) DO UPDATE SET
-                    status=excluded.status,
-                    reviewer=excluded.reviewer,
-                    reviewer_email=excluded.reviewer_email,
-                    reason=excluded.reason,
-                    manager_notes=excluded.manager_notes,
-                    ai_reviewed=excluded.ai_reviewed,
-                    ai_review_note=excluded.ai_review_note,
-                    review_reason=excluded.review_reason,
-                    employee_review_reason=excluded.employee_review_reason,
-                    security_event=excluded.security_event,
-                    redacted_pii_categories=excluded.redacted_pii_categories,
-                    risk_review=excluded.risk_review,
-                    security_report=excluded.security_report,
-                    receipt_info=excluded.receipt_info,
-                    receipt_hash=excluded.receipt_hash,
-                    ai_steps=excluded.ai_steps,
-                    interrupt_id=excluded.interrupt_id,
-                    call_id=excluded.call_id,
-                    alert_id=excluded.alert_id,
-                    updated_at=excluded.updated_at
-                """,
+                """
+                + (_UPDATE_SAVED_CLAIM_SQL if update_existing else ""),
                 (
                     record["expense_id"],
                     record["session_id"],
@@ -416,8 +440,13 @@ class SqliteExpenseStore:
             )
 
     def list_by_submitter(
-        self, submitter_email: str, *, limit: int = 50
+        self, submitter_email: str, *, limit: int | None = 50
     ) -> list[dict[str, Any]]:
+        """Returns the person's claims, newest first. ``limit=None`` returns all of them.
+
+        The money checks need all of them: with a limit, many tiny claims could
+        push the older ones out of sight and start a fresh ₹2,000.
+        """
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
@@ -426,7 +455,7 @@ class SqliteExpenseStore:
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (submitter_email.strip(), limit),
+                (submitter_email.strip(), -1 if limit is None else limit),
             ).fetchall()
             return [self._row_to_dict(r) for r in rows]
 
@@ -464,7 +493,7 @@ class SqliteExpenseStore:
         exclude_expense_id: str | None = None,
     ) -> dict[str, Any]:
         """Sums small (< threshold) INR claims within 7 days by BOTH bill date and submission day."""
-        rows = self.list_by_submitter(submitter_email, limit=500)
+        rows = self.list_by_submitter(submitter_email, limit=None)
         return _compute_7_day_totals(
             rows,
             reference_bill_date=reference_date,
@@ -690,16 +719,15 @@ class FirestoreExpenseStore:
         shop: str,
         exclude_expense_id: str | None = None,
     ) -> dict[str, Any] | None:
-        target_shop = _normalize_shop_key(shop)
         matches: list[dict[str, Any]] = []
-        for row in self.list_by_submitter(submitter_email, limit=500):
+        for row in self.list_by_submitter(submitter_email, limit=None):
             if exclude_expense_id and row.get("expense_id") == exclude_expense_id:
                 continue
             if str(row.get("date") or "").strip() != bill_date.strip():
                 continue
             if abs(float(row.get("amount", 0.0)) - float(amount)) > 0.01:
                 continue
-            if _normalize_shop_key(row.get("shop")) == target_shop:
+            if could_be_same_shop(row.get("shop"), shop):
                 matches.append(row)
         if not matches:
             return None
@@ -730,7 +758,8 @@ class FirestoreExpenseStore:
                 return match
         return matches[0]
 
-    def save_claim(self, record: dict[str, Any]) -> None:
+    @staticmethod
+    def _to_document(record: dict[str, Any]) -> dict[str, Any]:
         now = datetime.now(UTC).isoformat()
         receipt_info = record.get("receipt_info")
         receipt_hash = record.get("receipt_hash") or (
@@ -740,11 +769,33 @@ class FirestoreExpenseStore:
         )
         payload = {**record, "receipt_hash": receipt_hash, "updated_at": now}
         payload.setdefault("created_at", now)
-        self._col.document(record["expense_id"]).set(payload, merge=True)
+        return payload
+
+    def create_claim(self, record: dict[str, Any]) -> None:
+        """Adds a NEW claim. Never changes a claim that is already saved."""
+        from google.api_core.exceptions import AlreadyExists
+
+        expense_id = record["expense_id"]
+        try:
+            self._col.document(expense_id).create(self._to_document(record))
+        except AlreadyExists as exc:
+            # A save can be retried after a network hiccup even though it had
+            # worked. If the saved claim is this very one, all is well.
+            saved = self.get_by_expense_id(expense_id)
+            if saved is not None and saved.get("session_id") == record["session_id"]:
+                return
+            raise ClaimAlreadyExistsError(expense_id) from exc
+
+    def save_claim(self, record: dict[str, Any]) -> None:
+        """Saves the latest state of a claim (for example, a manager's decision)."""
+        self._col.document(record["expense_id"]).set(
+            self._to_document(record), merge=True
+        )
 
     def list_by_submitter(
-        self, submitter_email: str, *, limit: int = 50
+        self, submitter_email: str, *, limit: int | None = 50
     ) -> list[dict[str, Any]]:
+        """Returns the person's claims, newest first. ``limit=None`` returns all of them."""
         docs = self._col.where("submitter", "==", submitter_email.strip().lower()).stream()
         items = [d.to_dict() for d in docs]
         items.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
@@ -783,7 +834,7 @@ class FirestoreExpenseStore:
         threshold: float = 2000.0,
         exclude_expense_id: str | None = None,
     ) -> dict[str, Any]:
-        rows = self.list_by_submitter(submitter_email, limit=500)
+        rows = self.list_by_submitter(submitter_email, limit=None)
         return _compute_7_day_totals(
             rows,
             reference_bill_date=reference_date,

@@ -63,7 +63,10 @@ def create_reviewer_tools(expense_store: Any | None = None) -> list[Callable[...
                 "claims": [],
             }
 
-        lookback = max(1, min(int(days or 30), 90))
+        try:
+            lookback = max(1, min(int(days or 30), 90))
+        except (TypeError, ValueError):
+            lookback = 30  # the AI sent something that is not a number
         if expense_store is None:
             return {
                 "found": False,

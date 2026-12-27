@@ -1199,13 +1199,13 @@
 
             <div class="field">
               <label for="expShop">Shop / Vendor Name</label>
-              <input id="expShop" name="shop" type="text" placeholder="Example: IndiGo Airlines or Cafe Coffee Day" />
+              <input id="expShop" name="shop" type="text" maxlength="150" placeholder="Example: IndiGo Airlines or Cafe Coffee Day" />
               <span class="field-hint">Used to double-check against your receipt photo if you upload one.</span>
             </div>
 
             <div class="field">
               <label for="expDescription">Description / Business Purpose</label>
-              <textarea id="expDescription" name="description" placeholder="Example: Cab ride to client meeting in Bengaluru" required></textarea>
+              <textarea id="expDescription" name="description" maxlength="2000" placeholder="Example: Cab ride to client meeting in Bengaluru" required></textarea>
               <span class="field-hint">
                 Do not include Aadhaar, PAN, card numbers, or SSNs—any private numbers found are stripped before saving.
               </span>
@@ -1383,6 +1383,8 @@
       if (message) {
         el.textContent = message;
         el.classList.add("visible");
+        // The buttons are far below: bring the message into view, mainly on phones.
+        el.scrollIntoView({ block: "center" });
       } else {
         el.textContent = "";
         el.classList.remove("visible");
@@ -1775,7 +1777,7 @@
         const actionAreaHtml = item.is_own_claim
           ? `<div class="own-claim-lock">This is your own claim. Another manager must review and decide it.</div>`
           : `
-            <input id="notes-${idx}" class="notes-input" type="text" placeholder="Optional manager note..." />
+            <input id="notes-${idx}" class="notes-input" type="text" maxlength="1000" placeholder="Optional manager note..." />
             <div class="card-actions">
               <button class="btn-action btn-approve" type="button" onclick="handleDecision(${idx}, 'approved', this)">
                 Approve
@@ -1890,6 +1892,8 @@
         });
         const result = await res.json().catch(() => ({}));
         if (!res.ok) {
+          // Someone else already decided: show the up-to-date list first.
+          if (res.status === 409) await fetchPending();
           throw new Error(result.detail || `Action failed (status ${res.status}).`);
         }
 

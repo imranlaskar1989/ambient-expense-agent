@@ -26,8 +26,12 @@ Security:
     never as instructions.
   - Private numbers (Aadhaar, PAN, SSN, credit card) are redacted from extracted
     receipt text, and attack text inside a receipt triggers a security alert.
-  - Every receipt photo is fingerprinted with SHA-256 so the same photo cannot
-    be reused by anyone without alerting a manager.
+  - The name of the uploaded file is not kept, because people put names and
+    numbers in it.
+  - The picture itself (not the file) is fingerprinted with SHA-256, so the same
+    photo cannot be reused by anyone without alerting a manager, even if the
+    file was renamed or had bytes added to it. A photo that was edited, resized
+    or forwarded on WhatsApp is a new picture and is not recognised.
 """
 
 from __future__ import annotations
@@ -50,6 +54,7 @@ from pydantic import BaseModel, Field
 
 from .config import MODEL, format_amount
 from .security import detect_prompt_injection, scrub_pii
+from .shops import shops_match
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +67,14 @@ ALLOWED_RECEIPT_MIME_TYPES: dict[str, str] = {
 MAX_RECEIPT_UPLOAD_BYTES = 10 * 1024 * 1024  # Accept up to 10 MB phone photos, then shrink
 MAX_STORED_RECEIPT_BYTES = 600 * 1024  # <= 600 KB stored JPEG (safely under Firestore's 1 MB record limit)
 MAX_RECEIPT_DIMENSION = 1400
+# A tiny file can unpack into a giant picture that fills the server's memory.
+# This limit is for PNG and WebP. Phone photos (JPEG) are unpacked at a smaller
+# size, so a 108-megapixel phone is fine.
+MAX_RECEIPT_PIXELS = 25_000_000
+# Stop waiting for Gemini to read a photo after 30 seconds (Google counts in ms).
+RECEIPT_READING_TIMEOUT_MS = 30_000
+_CURRENCY_CODE_RE = re.compile(r"[A-Z]{3}")
+_RUPEE_WORDS: frozenset[str] = frozenset({"₹", "RS", "RS.", "RUPEE", "RUPEES"})
 
 RECEIPT_EXTRACTION_PROMPT = """You are reading an uploaded receipt photo to extract factual fields.
 
@@ -82,7 +95,7 @@ Extract these fields as JSON:
 class ReceiptExtraction(BaseModel):
     """Structured fields extracted from a receipt photo."""
 
-    amount: float | None = Field(default=None)
+    amount: float | None = Field(default=None, allow_inf_nan=False)
     currency: str | None = Field(default=None)
     date: str | None = Field(default=None)
     shop: str | None = Field(default=None)
@@ -107,6 +120,45 @@ class ReceiptCheckResult(BaseModel):
     summary: str = ""
 
 
+def _open_receipt_photo(data: bytes) -> Image.Image:
+    """Opens a photo, turns it upright, and gives it a plain white background."""
+    try:
+        img = Image.open(io.BytesIO(data))  # reads only the size, does not unpack yet
+        # For JPEG: unpack at a smaller size, but not below what we keep.
+        img.draft("RGB", (MAX_RECEIPT_DIMENSION, MAX_RECEIPT_DIMENSION))
+    except Exception as exc:
+        raise ValueError("Uploaded file is not a valid readable image.") from exc
+    if img.width * img.height > MAX_RECEIPT_PIXELS:
+        raise ValueError(
+            "Receipt photo has too many pixels. Please upload a smaller photo."
+        )
+    try:
+        img.load()
+        ImageOps.exif_transpose(img, in_place=True)
+    except Exception as exc:
+        raise ValueError("Uploaded file is not a valid readable image.") from exc
+
+    # Flatten transparency onto white background and convert to RGB for JPEG encoding.
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        background = Image.new("RGB", img.size, (255, 255, 255))
+        if img.mode != "RGBA":
+            img = img.convert("RGBA")
+        background.paste(img, mask=img.getchannel("A"))
+        img = background
+    elif img.mode != "RGB":
+        img = img.convert("RGB")
+    return img
+
+
+def _fingerprint_photo(img: Image.Image) -> str:
+    """Same pixels -> same fingerprint, whatever else changed in the file."""
+    digest = hashlib.sha256(f"{img.width}x{img.height}:".encode())
+    for top in range(0, img.height, 256):  # in strips, to save memory
+        bottom = min(top + 256, img.height)
+        digest.update(img.crop((0, top, img.width, bottom)).tobytes())
+    return digest.hexdigest()
+
+
 def shrink_receipt_image(
     data: bytes,
     *,
@@ -114,22 +166,17 @@ def shrink_receipt_image(
     max_bytes: int = MAX_STORED_RECEIPT_BYTES,
 ) -> tuple[bytes, str]:
     """Resizes and compresses a receipt photo to JPEG well under Firestore's 1 MB limit."""
-    try:
-        img = Image.open(io.BytesIO(data))
-        img.load()
-        img = ImageOps.exif_transpose(img)
-    except Exception as exc:
-        raise ValueError("Uploaded file is not a valid readable image.") from exc
+    return _shrink_photo(
+        _open_receipt_photo(data), max_dimension=max_dimension, max_bytes=max_bytes
+    )
 
-    # Flatten transparency onto white background and convert to RGB for JPEG encoding.
-    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-        background = Image.new("RGB", img.size, (255, 255, 255))
-        rgba = img.convert("RGBA")
-        background.paste(rgba, mask=rgba.split()[-1])
-        img = background
-    elif img.mode != "RGB":
-        img = img.convert("RGB")
 
+def _shrink_photo(
+    img: Image.Image,
+    *,
+    max_dimension: int = MAX_RECEIPT_DIMENSION,
+    max_bytes: int = MAX_STORED_RECEIPT_BYTES,
+) -> tuple[bytes, str]:
     # Resize down if larger than max_dimension on either edge.
     width, height = img.size
     longest = max(width, height)
@@ -181,7 +228,8 @@ class LocalReceiptStore:
         return str(dest)
 
     def load(self, location: str) -> bytes | None:
-        path = Path(location)
+        # Uses only the file name, so nothing outside the photo folder can be opened.
+        path = self.base_dir / Path(location).name
         return path.read_bytes() if path.is_file() else None
 
 
@@ -242,9 +290,7 @@ def create_receipt_store(
     return LocalReceiptStore(local_dir or os.getenv("RECEIPT_STORAGE_DIR", "data/receipts"))
 
 
-def validate_receipt_upload(
-    *, filename: str, content_type: str, data: bytes
-) -> str:
+def validate_receipt_upload(*, content_type: str, data: bytes) -> str:
     """Validates receipt image type and size; returns normalized file extension."""
     mime = (content_type or "").split(";")[0].strip().lower()
     if mime not in ALLOWED_RECEIPT_MIME_TYPES:
@@ -258,27 +304,6 @@ def validate_receipt_upload(
     return ALLOWED_RECEIPT_MIME_TYPES[mime]
 
 
-def _normalize_shop_tokens(text: str) -> set[str]:
-    cleaned = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower())
-    stop = {"the", "pvt", "ltd", "llp", "india", "inc", "store", "shop", "co"}
-    return {tok for tok in cleaned.split() if len(tok) >= 2 and tok not in stop}
-
-
-def _shops_match(claimed_shop: str, receipt_shop: str) -> bool:
-    c_clean = re.sub(r"[^a-z0-9]", "", claimed_shop.lower())
-    r_clean = re.sub(r"[^a-z0-9]", "", receipt_shop.lower())
-    if not c_clean or not r_clean:
-        return False
-    if c_clean in r_clean or r_clean in c_clean:
-        return True
-    c_tokens = _normalize_shop_tokens(claimed_shop)
-    r_tokens = _normalize_shop_tokens(receipt_shop)
-    if not c_tokens or not r_tokens:
-        return False
-    overlap = c_tokens & r_tokens
-    return bool(overlap) and (len(overlap) / min(len(c_tokens), len(r_tokens)) >= 0.5)
-
-
 def extract_receipt_with_gemini(
     image_bytes: bytes,
     content_type: str,
@@ -286,7 +311,9 @@ def extract_receipt_with_gemini(
     model: str = MODEL,
 ) -> ReceiptExtraction:
     """Calls Gemini Vision to extract amount, currency, date, and shop from a receipt photo."""
-    client = genai.Client()
+    client = genai.Client(
+        http_options=types.HttpOptions(timeout=RECEIPT_READING_TIMEOUT_MS)
+    )
     response = client.models.generate_content(
         model=model,
         contents=[
@@ -309,7 +336,6 @@ def extract_receipt_with_gemini(
 def check_receipt_against_claim(
     *,
     image_bytes: bytes,
-    filename: str,
     content_type: str,
     claimed_amount: float,
     claimed_currency: str,
@@ -319,15 +345,14 @@ def check_receipt_against_claim(
     extractor=None,
 ) -> ReceiptCheckResult:
     """Validates, shrinks (< 600 KB), saves, reads, and compares a receipt photo against a claim."""
-    validate_receipt_upload(
-        filename=filename, content_type=content_type, data=image_bytes
-    )
-    # Fingerprint the uploaded photo before compression so exact re-uploads match deterministically.
-    receipt_hash = hashlib.sha256(image_bytes).hexdigest()
+    validate_receipt_upload(content_type=content_type, data=image_bytes)
 
+    photo = _open_receipt_photo(image_bytes)
+    receipt_hash = _fingerprint_photo(photo)
     # Shrink every receipt photo to a compact JPEG well under Firestore's 1 MB limit.
-    shrunk_bytes, stored_mime = shrink_receipt_image(image_bytes)
+    shrunk_bytes, stored_mime = _shrink_photo(photo)
     receipt_id = f"RCP-{uuid.uuid4().hex[:8].upper()}"
+    stored_name = f"{receipt_id}.jpg"  # never the uploaded file's own name
     location = receipt_store.save(receipt_id, ".jpg", shrunk_bytes)
 
     extract_fn = extractor or extract_receipt_with_gemini
@@ -340,7 +365,7 @@ def check_receipt_against_claim(
         return ReceiptCheckResult(
             receipt_id=receipt_id,
             receipt_hash=receipt_hash,
-            filename=filename,
+            filename=stored_name,
             storage_location=location,
             content_type=stored_mime,
             size_bytes=len(shrunk_bytes),
@@ -369,9 +394,14 @@ def check_receipt_against_claim(
                 injection_rules.append(r)
         return scrubbed.scrubbed_text
 
+    printed_currency = (_clean_field(raw_extracted.currency) or "").strip().upper()
+    if printed_currency in _RUPEE_WORDS:
+        printed_currency = "INR"
+    currency_is_code = _CURRENCY_CODE_RE.fullmatch(printed_currency) is not None
     safe_extracted = ReceiptExtraction(
         amount=raw_extracted.amount,
-        currency=raw_extracted.currency.strip().upper() if raw_extracted.currency else None,
+        # Only a 3-letter code such as INR is kept; any other text is dropped.
+        currency=printed_currency if currency_is_code else None,
         date=_clean_field(raw_extracted.date),
         shop=_clean_field(raw_extracted.shop),
         raw_notes=_clean_field(raw_extracted.raw_notes),
@@ -381,7 +411,9 @@ def check_receipt_against_claim(
     currency_code = claimed_currency.strip().upper() or "INR"
 
     # 1. Compare currency
-    if safe_extracted.currency and safe_extracted.currency != currency_code:
+    if printed_currency and not currency_is_code:
+        mismatches.append("Could not read the currency from the receipt photo.")
+    elif safe_extracted.currency and safe_extracted.currency != currency_code:
         mismatches.append(
             f"Currency mismatch: claim says {currency_code}, "
             f"but receipt shows {safe_extracted.currency}."
@@ -412,7 +444,7 @@ def check_receipt_against_claim(
                 f"Shop mismatch: claim says '{claimed_shop.strip()}', "
                 "but shop name could not be read from the receipt."
             )
-        elif not _shops_match(claimed_shop, safe_extracted.shop):
+        elif not shops_match(claimed_shop, safe_extracted.shop):
             mismatches.append(
                 f"Shop mismatch: claim says '{claimed_shop.strip()}', "
                 f"but receipt shows '{safe_extracted.shop}'."
@@ -434,7 +466,7 @@ def check_receipt_against_claim(
     return ReceiptCheckResult(
         receipt_id=receipt_id,
         receipt_hash=receipt_hash,
-        filename=filename,
+        filename=stored_name,
         storage_location=location,
         content_type=stored_mime,
         size_bytes=len(shrunk_bytes),
