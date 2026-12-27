@@ -1,7 +1,8 @@
 """Attempts to cheat or break the app with made-up claims.
 
-Every test here is something that worked against an earlier version. No real AI,
-no network and no real person's data are used.
+Most of these tricks worked against an earlier version. The other tests make sure
+that ordinary claims still pass. No real AI, no network and no real person's data
+are used.
 """
 
 from __future__ import annotations
