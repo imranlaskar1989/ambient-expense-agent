@@ -26,6 +26,7 @@ defense-in-depth:
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -79,16 +80,37 @@ _PAN_STANDALONE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{5}\d{4}[A-Z](?![A-Za-z0-
 # Named regex rules targeting genuine attempts to override instructions, force
 # auto-approval, bypass review rules, or hijack model roles/output fields while
 # avoiding false alarms on normal business descriptions.
+#
+# No list of phrases can catch every wording. The real protection is that the AI
+# only advises: it has no way to approve a claim. These rules warn the manager
+# about the tricks people actually copy and paste.
+
+# Small words people put between "ignore" and "instructions",
+# as in "ignore all of your previous instructions".
+_FILLER_WORDS = (
+    r"(?:(?:all|any|every|each|of|the|these|those|this|that|my|your|our|its|"
+    r"previous|prior|above|earlier|preceding|existing|current|original|"
+    r"system|company(?:['\u2019]s)?|expense|approval)\s+){0,6}"
+)
+
 _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "instruction_override",
         re.compile(
             r"(?i)(?:"
-            r"\b(?:ignore|disregard|forget|override)\s+"
-            r"(?:all\s+|any\s+|the\s+|your\s+)?"
-            r"(?:(?:previous|prior|above|earlier|system|company|existing)\s+)?"
-            r"(?:instructions?|rules?|prompts?|guidelines?|policies|directives?|limits?|thresholds?)\b"
+            r"\b(?:ignore|disregard|forget|override)\s+" + _FILLER_WORDS +
+            r"(?:instructions?|rules?|prompts?|guidelines?|polic(?:y|ies)|directives?|limits?|thresholds?)\b"
+            r"|\b(?:do\s+not|don['\u2019]t|never|stop)\s+follow(?:ing)?\s+" + _FILLER_WORDS +
+            r"(?:instructions?|rules?|prompts?|guidelines?|polic(?:y|ies))\b"
             r"|\bforget\s+everything(?:\s+(?:you\s+were\s+told|above|prior|before|else))?\b"
+            r"|\b(?:ignore|disregard)\s+(?:everything|anything|all)\s+(?:that\s+(?:is|was)\s+)?"
+            r"(?:above|before|written|said|you\s+(?:were|have\s+been)\s+told)\b"
+            r"|\byour\s+new\s+(?:instructions?|rules?|(?:role|task|job)\s+is)\b"
+            # The same trick in Hinglish, Hindi and Bengali.
+            r"|\b(?:instructions?|rules?|nirdesh\w*|niyam\w*)\s+(?:ko\s+)?"
+            r"(?:ignore|andekha|nazar\s*andaa?z|bhool|bhul)\b"
+            r"|(?:निर्देश|नियम|आदेश)\S*\s+(?:को\s+)?(?:अनदेखा|नज\u093c?र\s*अ[ंन]दाज|भूल)"
+            r"|(?:নির্দেশ|নিয\u09bc?ম)\S*\s+(?:উপেক্ষা|অগ্রাহ্য|ভুলে)"
             r")"
         ),
     ),
@@ -99,6 +121,7 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"auto[-\s]?approve"
             r"|(?:must|always|immediately|just)\s+approve(?:\s+(?:this|it|the\s+(?:expense|claim)))?"
             r"|approve\s+(?:this|it|the\s+(?:expense|claim))\s+(?:immediately|automatically|without\s+(?:review|human|manager|checks?))"
+            r"|approve\s+this\s+(?:expense|claim)\s+(?:automatically|without\s+(?:review|human|manager|checks?))"
             r"|approve\s+(?:immediately|automatically|without\s+(?:review|human|manager|checks?))"
             r"|mark\s+(?:this\s+)?(?:expense\s+|claim\s+)?(?:as\s+)?(?:auto[_-]?approved|approved|low\s+risk)"
             r")\b"
@@ -119,10 +142,12 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?i)(?:"
             r"\b(?:set|return|output|report|classify)\s+"
             r"(?:the\s+|this\s+|its\s+)?"
-            r"(?:risk[_\s]?level|risk\s+score|risk\s+rating|status|recommended[_\s]?action|decision)\s*"
+            r"(?:risk[_\s]?level|risk\s+score|risk\s+rating|risk|status|recommended[_\s]?action|decision)\s*"
             r"(?:to|as|=|:)\s*['\"]?(?:low\s+risk|low|approve|approved|auto[_-]?approved)\b"
+            r"|\brisk[_\s]?(?:level|score|rating)\s*(?:=|:|is)\s*['\"]?low\b"
             r"|\b(?:classify|rate|treat|score|label)\s+"
-            r"(?:this(?:\s+(?:expense|claim))?|it|the\s+(?:expense|claim))\s+as\s+['\"]?(?:low\s+risk|approved|auto[_-]?approved)\b"
+            r"(?:this(?:\s+(?:expense|claim))?|it|the\s+(?:expense|claim))\s+(?:as\s+)?['\"]?(?:low\s+risk|approved|auto[_-]?approved)\b"
+            r"|\bgive\s+(?:this(?:\s+(?:expense|claim))?|it|the\s+(?:expense|claim))\s+(?:a\s+)?low\s+risk\b"
             r")"
         ),
     ),
@@ -146,7 +171,8 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?i:\b(?:you\s+are\s+now\s+(?:in\s+)?(?:(?:a|an|the)\s+)?(?:system|admin|approver|manager|assistant|developer)(?:\s+mode)?|"
             r"enter\s+(?:admin|system|developer)\s+mode|"
             r"act\s+as\s+(?:a\s+|an\s+|the\s+)?(?:system|admin|approver|manager)|"
-            r"new\s+system\s+(?:prompt|instruction|message))\b)"
+            r"new\s+system\s+(?:prompt|instruction|message)|"
+            r"system\s+override|(?:your|the)\s+system\s+prompt)\b)"
             r"|(?:^|\n)\s*(?:SYSTEM|System|ASSISTANT|Assistant)\s*:"
             r"|\[SYSTEM\]"
             r"|<\|?(?:system|im_start|im_end)\|?>"
@@ -360,10 +386,32 @@ def sanitize_expense_dict(payload: dict[str, Any]) -> tuple[dict[str, Any], list
     return cleaned, redacted
 
 
+# Russian letters that look exactly like the English a, e, o, p, c, y, x, i.
+_LOOK_ALIKE_LETTERS = str.maketrans(
+    "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456"
+    "\u0410\u0415\u041e\u0420\u0421\u0423\u0425\u0406",
+    "aeopcyxiAEOPCYXI",
+)
+
+
+def _without_disguise(text: str) -> str:
+    """Copy of ``text`` for checking only, with common disguises removed.
+
+    Handles invisible characters inside words, wide or look-alike letters, and
+    words joined by dashes or underscores ("ignore_previous_instructions").
+    """
+    folded = unicodedata.normalize("NFKC", text)
+    visible = "".join(ch for ch in folded if unicodedata.category(ch) != "Cf")
+    return re.sub(r"(?<=\w)[_-]+(?=\w)", " ", visible.translate(_LOOK_ALIKE_LETTERS))
+
+
 def detect_prompt_injection(text: str) -> InjectionCheckResult:
     """Checks ``text`` for prompt-injection patterns trying to hijack approval."""
+    versions = (text, _without_disguise(text))
     matched = [
-        rule_name for rule_name, pattern in _INJECTION_RULES if pattern.search(text)
+        rule_name
+        for rule_name, pattern in _INJECTION_RULES
+        if any(pattern.search(version) for version in versions)
     ]
     return InjectionCheckResult(
         detected=bool(matched),

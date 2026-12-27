@@ -38,22 +38,32 @@ import contextlib
 import json
 import logging
 import os
+import re
 import tempfile
 import uuid
-from collections.abc import AsyncIterator
+import weakref
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from google.adk.agents.run_config import RunConfig
 from google.adk.apps import App, ResumabilityConfig
 from google.adk.artifacts import InMemoryArtifactService
 from google.adk.runners import Runner
 from google.genai import types
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -71,12 +81,21 @@ from expense_agent.auth import (
     verify_session_cookie_value,
 )
 from expense_agent.config import DEFAULT_CONFIG, ExpenseWorkflowConfig
+from expense_agent.models import validate_expense_date
 from expense_agent.receipts import (
     LocalReceiptStore,
     check_receipt_against_claim,
 )
-from expense_agent.security import sanitize_expense_dict
-from expense_agent.storage import SqliteExpenseStore, SqliteSessionService
+from expense_agent.security import (
+    detect_prompt_injection_in_payload,
+    sanitize_expense_dict,
+    scrub_pii,
+)
+from expense_agent.storage import (
+    ClaimAlreadyExistsError,
+    SqliteExpenseStore,
+    SqliteSessionService,
+)
 
 load_dotenv()
 
@@ -89,6 +108,10 @@ logger = logging.getLogger("ambient_expense_agent")
 REQUEST_INPUT_TOOL_NAME = "adk_request_input"
 BASE_DIR = Path(__file__).resolve().parent
 UI_HTML_PATH = BASE_DIR / "static" / "index.html"
+
+# Anything above this is a typing mistake, not an expense.
+MAX_CLAIM_AMOUNT = 1_000_000_000_000.0
+_CLAIM_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 # Public routes that do not require an active login session.
 _PUBLIC_PATHS: frozenset[str] = frozenset(
@@ -117,7 +140,12 @@ class ExpenseSubmissionRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    amount: float = Field(..., gt=0, description="Expense amount (must be positive).")
+    amount: float = Field(
+        ...,
+        gt=0,
+        le=MAX_CLAIM_AMOUNT,
+        description="Expense amount (must be positive).",
+    )
     currency: str = Field(
         default="INR", min_length=1, max_length=10, description="Currency code (INR by default)."
     )
@@ -126,6 +154,39 @@ class ExpenseSubmissionRequest(BaseModel):
     description: str = Field(..., min_length=1, max_length=2000)
     date: str = Field(..., min_length=1, max_length=200)
     expense_id: str | None = Field(default=None, max_length=64)
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _trim_text(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("expense_id")
+    @classmethod
+    def _check_claim_id(cls, value: str | None) -> str | None:
+        """Allows only plain claim IDs that private-number hiding will never change.
+
+        An ID shaped like a PAN used to be rewritten to "[REDACTED_PAN]". Two
+        different claims then shared one ID, and a small auto-approved claim
+        could mark a large waiting claim as approved without any manager.
+        """
+        if not value:
+            return None
+        if not _CLAIM_ID_RE.fullmatch(value):
+            raise ValueError("Use only letters, numbers, '-' and '_'")
+        if scrub_pii(value).redacted_categories:
+            raise ValueError(
+                "This looks like a PAN, Aadhaar or card number. Please use another ID"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _round_rupees_to_paise(self) -> ExpenseSubmissionRequest:
+        """₹1,999.999 is really ₹2,000.00, so it must not pass as "under ₹2,000"."""
+        if self.currency.upper() == "INR":
+            self.amount = round(self.amount, 2)
+            if self.amount <= 0:
+                raise ValueError("The amount must be at least ₹0.01")
+        return self
 
 
 class ActionRequest(BaseModel):
@@ -148,6 +209,32 @@ class ActionRequest(BaseModel):
         default=None,
         description="Optional session owner user_id; verified against the stored session.",
     )
+
+
+_FIELD_LABELS: dict[str, str] = {
+    "amount": "Amount",
+    "currency": "Currency",
+    "category": "Category",
+    "shop": "Shop name",
+    "description": "Description",
+    "date": "Date",
+    "expense_id": "Claim ID",
+    "notes": "Manager note",
+}
+
+
+def _plain_error_message(errors: Sequence[Any]) -> str:
+    """Turns a list of form errors into sentences that the page can show.
+
+    What the person typed is not repeated, because it may hold a private number.
+    """
+    sentences: list[str] = []
+    for error in errors:
+        path = [str(part) for part in error.get("loc") or () if part != "body"]
+        message = str(error.get("msg") or "Not valid").removeprefix("Value error, ")
+        label = f"{_FIELD_LABELS.get(path[0], path[0])}: " if path else ""
+        sentences.append(f"{label}{message}.")
+    return " ".join(sentences)
 
 
 def _get_field(obj: Any, *names: str, default: Any = None) -> Any:
@@ -177,8 +264,25 @@ def _to_plain_dict(obj: Any) -> Any:
     return str(obj)
 
 
+def _finished_decision(session: Any) -> dict[str, Any] | None:
+    """Returns the manager decision that the workflow has completed, if any."""
+    outcome = _get_field(_get_field(session, "state"), "outcome")
+    if isinstance(outcome, dict) and outcome.get("status") in ("approved", "rejected"):
+        return outcome
+    return None
+
+
 def extract_unresolved_requests(session: Any) -> list[dict[str, Any]]:
-    """Identifies unresolved ``adk_request_input`` approval requests in a session."""
+    """Identifies unresolved ``adk_request_input`` approval requests in a session.
+
+    A manager's answer counts only once the workflow has finished with it. If
+    the app stopped halfway, the request stays open so that a manager can answer
+    again. Otherwise the claim would be stuck forever.
+
+    Only requests made by the workflow itself count. A tricked AI can write a call
+    with the same name and other claim details in it, but ADK marks only the
+    workflow's own request as waiting (``long_running_tool_ids``).
+    """
     events = _get_field(session, "events", default=[]) or []
     pending_calls: dict[str, dict[str, Any]] = {}
     resolved_ids: set[str] = set()
@@ -187,6 +291,9 @@ def extract_unresolved_requests(session: Any) -> list[dict[str, Any]]:
         content = _get_field(event, "content")
         parts = _get_field(content, "parts", default=[]) or []
         event_timestamp = _get_field(event, "timestamp")
+        waiting_ids = (
+            _get_field(event, "long_running_tool_ids", "longRunningToolIds") or ()
+        )
 
         for part in parts:
             fn_call = _get_field(part, "function_call", "functionCall")
@@ -199,7 +306,7 @@ def extract_unresolved_requests(session: Any) -> list[dict[str, Any]]:
                         or args.get("interruptId")
                         or args.get("interrupt_id")
                     )
-                    if not call_id:
+                    if not call_id or call_id not in waiting_ids:
                         continue
                     interrupt_id = str(
                         args.get("interruptId") or args.get("interrupt_id") or call_id
@@ -250,6 +357,9 @@ def extract_unresolved_requests(session: Any) -> list[dict[str, Any]]:
                         for key in ("interruptId", "interrupt_id", "id"):
                             if resp_body.get(key):
                                 resolved_ids.add(str(resp_body[key]))
+
+    if _finished_decision(session) is None:
+        resolved_ids.clear()
 
     return [
         item
@@ -371,10 +481,11 @@ def _db_record_to_pending_item(
 
 
 def _employee_receipt_info(receipt_info: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Strips internal security rule names before returning receipt_info to an employee."""
+    """Strips security rule names and the server's file path before an employee sees receipt_info."""
     if not isinstance(receipt_info, dict):
         return receipt_info
-    return {k: v for k, v in receipt_info.items() if k != "matched_injection_rules"}
+    hidden = ("matched_injection_rules", "storage_location")
+    return {k: v for k, v in receipt_info.items() if k not in hidden}
 
 
 def _employee_visible_reason(record: dict[str, Any]) -> str | None:
@@ -526,13 +637,18 @@ def create_app(
     fastapi_app.state.runner = runner
     fastapi_app.state.token_verifier = token_verifier
     fastapi_app.state._temp_dir_handle = temp_dir_handle
-    submitter_locks: dict[str, asyncio.Lock] = {}
 
-    def _get_submitter_lock(email: str) -> asyncio.Lock:
-        key = email.strip().lower()
-        lock = submitter_locks.get(key)
+    # Makes requests about the same person, photo or approval wait for each other.
+    # A lock disappears by itself once nobody is using it. Locks live in the memory
+    # of one running copy of the app, so run only one copy (see deploy.sh).
+    locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+        weakref.WeakValueDictionary()
+    )
+
+    def _get_lock(name: str) -> asyncio.Lock:
+        lock = locks.get(name)
         if lock is None:
-            lock = submitter_locks[key] = asyncio.Lock()
+            lock = locks[name] = asyncio.Lock()
         return lock
 
     class RequireLoginMiddleware(BaseHTTPMiddleware):
@@ -557,6 +673,14 @@ def create_app(
             return await call_next(request)
 
     fastapi_app.add_middleware(RequireLoginMiddleware)
+
+    @fastapi_app.exception_handler(RequestValidationError)
+    async def show_plain_error(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422, content={"detail": _plain_error_message(exc.errors())}
+        )
 
     @fastapi_app.get("/health")
     async def health() -> dict[str, str]:
@@ -642,7 +766,6 @@ def create_app(
 
         content_type = (request.headers.get("content-type") or "").lower()
         receipt_bytes: bytes | None = None
-        receipt_filename = ""
         receipt_mime = ""
 
         if "multipart/form-data" in content_type:
@@ -661,7 +784,6 @@ def create_app(
                 data_bytes = await upload.read()
                 if data_bytes:
                     receipt_bytes = data_bytes
-                    receipt_filename = str(getattr(upload, "filename", "") or "receipt.jpg")
                     receipt_mime = str(getattr(upload, "content_type", "") or "image/jpeg")
         else:
             try:
@@ -674,17 +796,16 @@ def create_app(
         try:
             body = ExpenseSubmissionRequest.model_validate(raw_fields)
         except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+            raise HTTPException(
+                status_code=422, detail=_plain_error_message(exc.errors())
+            ) from exc
 
-        expense_id = (
-            body.expense_id.strip()
-            if body.expense_id and body.expense_id.strip()
-            else f"EXP-{uuid.uuid4().hex[:8].upper()}"
-        )
+        expense_id = body.expense_id or f"EXP-{uuid.uuid4().hex[:8].upper()}"
 
-        # Idempotency: if this exact claim ID already exists, handle it only once.
-        existing = active_store.get_by_expense_id(expense_id)
-        if existing is not None:
+        def _answer_if_already_saved() -> dict[str, Any] | None:
+            existing = active_store.get_by_expense_id(expense_id)
+            if existing is None:
+                return None
             if existing["submitter"].strip().lower() != user.email.lower():
                 raise HTTPException(
                     status_code=409,
@@ -704,6 +825,10 @@ def create_app(
                 "redacted_pii_categories": existing.get("redacted_pii_categories") or [],
                 "message": "Duplicate claim ID ignored — returning the existing claim.",
             }
+
+        # Idempotency: if this exact claim ID already exists, handle it only once.
+        if (already_saved := _answer_if_already_saved()) is not None:
+            return already_saved
 
         # Build claim strictly using the signed-in user's verified email as submitter.
         raw_claim: dict[str, Any] = {
@@ -725,6 +850,14 @@ def create_app(
                 f"Privacy check: removed private numbers ({', '.join(redacted_categories)}) before saving."
             )
 
+        # Refuse a wrong date now, before the photo is saved and before any AI call.
+        # A claim with trick text is not refused: the workflow sends it to a manager.
+        if not detect_prompt_injection_in_payload(sanitized_claim).detected:
+            try:
+                validate_expense_date(sanitized_claim["date"])
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
         # Run receipt shrinking + Gemini Vision reading in a background thread so
         # slow image processing never freezes the event loop for other users.
         receipt_info_dict: dict[str, Any] | None = None
@@ -733,7 +866,6 @@ def create_app(
                 receipt_check = await run_in_threadpool(
                     check_receipt_against_claim,
                     image_bytes=receipt_bytes,
-                    filename=receipt_filename,
                     content_type=receipt_mime,
                     claimed_amount=body.amount,
                     claimed_currency=sanitized_claim["currency"],
@@ -749,7 +881,7 @@ def create_app(
             for cat in receipt_check.redacted_pii_categories:
                 if cat not in redacted_categories:
                     redacted_categories.append(cat)
-            pre_steps.append(f"Receipt check ({receipt_filename}): {receipt_check.summary}")
+            pre_steps.append(f"Receipt check: {receipt_check.summary}")
             sanitized_claim["_receipt_info"] = receipt_info_dict
 
         if redacted_categories:
@@ -758,36 +890,46 @@ def create_app(
             sanitized_claim["_pre_ai_steps"] = pre_steps
 
         # Serialize claims from the same submitter so two simultaneous submissions
-        # cannot both slip past the 7-day ₹2,000 limit or duplicate checks.
-        async with _get_submitter_lock(user.email):
+        # cannot both slip past the 7-day ₹2,000 limit or duplicate checks. The same
+        # goes for one receipt photo sent by two people at the same moment.
+        photo_hash = (receipt_info_dict or {}).get("receipt_hash")
+        photo_lock = (
+            _get_lock(f"photo:{photo_hash}") if photo_hash else contextlib.nullcontext()
+        )
+        async with photo_lock, _get_lock(f"person:{user.email.lower()}"):
             # Re-check duplicate expense_id inside the lock in case two identical
             # requests arrived concurrently.
-            existing_locked = active_store.get_by_expense_id(expense_id)
-            if existing_locked is not None:
-                if existing_locked["submitter"].strip().lower() != user.email.lower():
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"Claim ID '{expense_id}' already exists.",
-                    )
-                return {
-                    "duplicate": True,
-                    "status": existing_locked["status"],
-                    "session_id": existing_locked["session_id"],
-                    "user_id": existing_locked["user_id"],
-                    "interrupt_id": existing_locked.get("interrupt_id"),
-                    "expense": _db_record_to_my_claim(existing_locked)["expense"],
-                    "ai_reviewed": existing_locked["ai_reviewed"],
-                    "ai_review_note": existing_locked.get("ai_review_note"),
-                    "receipt_info": _employee_receipt_info(existing_locked.get("receipt_info")),
-                    "security_event": existing_locked["security_event"],
-                    "redacted_pii_categories": existing_locked.get("redacted_pii_categories") or [],
-                    "message": "Duplicate claim ID ignored — returning the existing claim.",
-                }
+            if (already_saved := _answer_if_already_saved()) is not None:
+                return already_saved
 
             session = await active_session_service.create_session(
                 app_name=app_name,
                 user_id=user.email,
             )
+
+            async def _discard_session() -> None:
+                with contextlib.suppress(Exception):
+                    await active_session_service.delete_session(
+                        app_name=app_name,
+                        user_id=user.email,
+                        session_id=session.id,
+                    )
+
+            async def _add_new_claim(
+                record: dict[str, Any],
+            ) -> dict[str, Any] | None:
+                """Saves a new claim, or returns the answer for an ID that was just taken."""
+                try:
+                    active_store.create_claim(record)
+                except ClaimAlreadyExistsError as exc:
+                    await _discard_session()
+                    if (answer := _answer_if_already_saved()) is None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="This claim could not be saved. Please send it again.",
+                        ) from exc
+                    return answer
+                return None
 
             envelope_text = json.dumps({"data": sanitized_claim})
             collected_events: list[Any] = []
@@ -808,14 +950,7 @@ def create_app(
                 isinstance(structured_outcome, dict)
                 and structured_outcome.get("status") == "invalid_event"
             ):
-                try:
-                    await active_session_service.delete_session(
-                        app_name=app_name,
-                        user_id=user.email,
-                        session_id=session.id,
-                    )
-                except Exception:
-                    pass
+                await _discard_session()
                 raise HTTPException(
                     status_code=422,
                     detail=str(structured_outcome.get("error") or "Invalid expense claim."),
@@ -843,7 +978,7 @@ def create_app(
                     )
                 )
                 record = {
-                    "expense_id": exp["expense_id"],
+                    "expense_id": expense_id,
                     "session_id": session.id,
                     "user_id": user.email,
                     "submitter": exp["submitter"],
@@ -878,7 +1013,8 @@ def create_app(
                     "alert_id": pending_item.get("alert_id"),
                     "created_at": pending_item.get("created_at") or datetime.now(UTC).isoformat(),
                 }
-                active_store.save_claim(record)
+                if (already_saved := await _add_new_claim(record)) is not None:
+                    return already_saved
                 if pending_item["security_event"]:
                     employee_message = "Claim sent to a manager for security review."
                 elif pending_item["ai_reviewed"] is False:
@@ -904,13 +1040,19 @@ def create_app(
                     "message": employee_message,
                 }
 
-            outcome_dict = (
-                structured_outcome if isinstance(structured_outcome, dict) else {}
-            )
+            if (structured_outcome or {}).get("status") != "auto_approved":
+                # Approve only if the workflow clearly said so. If it ended early,
+                # save nothing: a claim must never be approved by accident.
+                await _discard_session()
+                raise HTTPException(
+                    status_code=500,
+                    detail="Your claim could not be checked. Please send it again.",
+                )
+            outcome_dict = structured_outcome
             exp = outcome_dict.get("expense") or sanitized_claim
             saved_receipt = outcome_dict.get("receipt_info") or receipt_info_dict
             record = {
-                "expense_id": exp["expense_id"],
+                "expense_id": expense_id,
                 "session_id": session.id,
                 "user_id": user.email,
                 "submitter": exp["submitter"],
@@ -920,7 +1062,7 @@ def create_app(
                 "shop": exp.get("shop") or "",
                 "description": exp["description"],
                 "date": exp["date"],
-                "status": outcome_dict.get("status", "auto_approved"),
+                "status": outcome_dict["status"],
                 "reviewer": outcome_dict.get("reviewer"),
                 "reviewer_email": outcome_dict.get("reviewer_email") or "",
                 "reason": outcome_dict.get("reason"),
@@ -943,14 +1085,14 @@ def create_app(
                 "alert_id": outcome_dict.get("alert_id"),
                 "created_at": outcome_dict.get("recorded_at") or datetime.now(UTC).isoformat(),
             }
-            active_store.save_claim(record)
+            if (already_saved := await _add_new_claim(record)) is not None:
+                return already_saved
 
             # Strip ai_steps from employee-visible outcome as well.
-            public_outcome = (
-                {k: v for k, v in outcome_dict.items() if k != "ai_steps"}
-                if outcome_dict
-                else structured_outcome
-            )
+            public_outcome = {
+                **{k: v for k, v in outcome_dict.items() if k != "ai_steps"},
+                "receipt_info": _employee_receipt_info(saved_receipt),
+            }
             return {
                 "duplicate": False,
                 "status": record["status"],
@@ -1081,6 +1223,57 @@ def create_app(
     ) -> dict[str, Any]:
         """Resumes a paused in-process ADK workflow with a signed-in manager's decision."""
         manager = _require_manager(request)
+        # If two managers press a button at the same moment, the second one waits
+        # and is then told what the first one decided.
+        async with _get_lock(f"approval:{session_id}"):
+            return await _decide_claim(session_id, body, manager)
+
+    def _save_decision(
+        session_id: str, owner_email: str, outcome: dict[str, Any]
+    ) -> None:
+        """Copies a finished decision from the workflow into the claims list."""
+        active_store = fastapi_app.state.expense_store
+        existing = active_store.get_by_session_id(session_id) or {}
+        active_store.save_claim(
+            {
+                **existing,
+                **outcome["expense"],
+                "session_id": session_id,
+                "user_id": owner_email,
+                "status": outcome["status"],
+                "reviewer": outcome.get("reviewer"),
+                "reviewer_email": outcome.get("reviewer_email") or "",
+                "reason": outcome.get("reason") or f"Manager {outcome['status']}.",
+                "manager_notes": outcome.get("manager_notes") or "",
+                "ai_reviewed": outcome.get(
+                    "ai_reviewed", existing.get("ai_reviewed", True)
+                ),
+                "ai_review_note": outcome.get(
+                    "ai_review_note", existing.get("ai_review_note")
+                ),
+                "ai_steps": outcome.get("ai_steps") or existing.get("ai_steps") or [],
+                "receipt_info": outcome.get("receipt_info")
+                or existing.get("receipt_info"),
+                "security_event": outcome.get(
+                    "security_event", existing.get("security_event", False)
+                ),
+                "redacted_pii_categories": outcome.get(
+                    "redacted_pii_categories",
+                    existing.get("redacted_pii_categories") or [],
+                ),
+                "risk_review": outcome.get("risk_review", existing.get("risk_review")),
+                "security_report": outcome.get(
+                    "security_report", existing.get("security_report")
+                ),
+                "interrupt_id": None,
+                "call_id": None,
+                "alert_id": outcome.get("alert_id") or existing.get("alert_id"),
+            }
+        )
+
+    async def _decide_claim(
+        session_id: str, body: ActionRequest, manager: AuthenticatedUser
+    ) -> dict[str, Any]:
         active_runner: Runner = fastapi_app.state.runner
         active_store = fastapi_app.state.expense_store
 
@@ -1094,6 +1287,24 @@ def create_app(
         session_user_id = str(
             _get_field(full_session, "user_id", "userId", default="")
         )
+
+        earlier = _finished_decision(full_session)
+        saved = active_store.get_by_session_id(session_id) or {}
+        if saved.get("status") in ("approved", "rejected"):
+            earlier = saved
+        elif earlier is not None:
+            # The app stopped after the decision but before the claims list was
+            # updated. Finish that step now.
+            _save_decision(session_id, session_user_id, earlier)
+        if earlier is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"This claim was already {earlier['status']} by "
+                    f"{earlier.get('reviewer') or 'a manager'}."
+                ),
+            )
+
         unresolved = extract_unresolved_requests(full_session)
         matching = [
             item
@@ -1104,7 +1315,7 @@ def create_app(
         if not matching:
             raise HTTPException(
                 status_code=409,
-                detail="This expense claim has no pending approval matching that request ID (it may already be resolved).",
+                detail="This expense claim has no pending approval matching that request ID.",
             )
 
         pending_item = matching[0]
@@ -1121,11 +1332,13 @@ def create_app(
                 detail="You cannot approve or reject your own expense claim.",
             )
 
+        # Private numbers are hidden in manager notes too: the employee sees them.
+        notes = scrub_pii(body.notes.strip()).scrubbed_text
         resume_response_payload = {
             "decision": body.decision,
             "reviewer": manager.name,
             "reviewer_email": manager.email,
-            "notes": body.notes.strip(),
+            "notes": notes,
         }
 
         resume_message = types.Content(
@@ -1151,58 +1364,21 @@ def create_app(
 
         review_summary, structured_outcome = extract_review_summary(collected_events)
 
+        if (structured_outcome or {}).get("status") != body.decision:
+            # The workflow could not continue, for example because its saved history
+            # is damaged. All checks above have passed, so the manager's decision
+            # counts. Otherwise nobody could ever decide this claim.
+            logger.warning("Workflow gave no answer for session %s.", session_id)
+            structured_outcome = {
+                "expense": expense,
+                "status": body.decision,
+                "reviewer": manager.name,
+                "reviewer_email": manager.email,
+                "reason": notes or f"Manager {body.decision}.",
+                "manager_notes": notes,
+            }
         # Persist the completed decision to the database so restarts lose nothing.
-        existing = active_store.get_by_session_id(session_id) or {}
-        outcome_dict = structured_outcome if isinstance(structured_outcome, dict) else {}
-        final_exp = outcome_dict.get("expense") or expense
-        if final_exp.get("expense_id"):
-            active_store.save_claim(
-                {
-                    **existing,
-                    "expense_id": final_exp["expense_id"],
-                    "session_id": session_id,
-                    "user_id": session_user_id,
-                    "submitter": final_exp.get("submitter") or session_user_id,
-                    "amount": final_exp.get("amount", existing.get("amount", 0.0)),
-                    "currency": final_exp.get("currency", existing.get("currency", "INR")),
-                    "category": final_exp.get("category", existing.get("category", "")),
-                    "shop": final_exp.get("shop", existing.get("shop", "")),
-                    "description": final_exp.get("description", existing.get("description", "")),
-                    "date": final_exp.get("date", existing.get("date", "")),
-                    "status": outcome_dict.get("status", body.decision),
-                    "reviewer": manager.name,
-                    "reviewer_email": manager.email,
-                    "reason": outcome_dict.get("reason") or f"Manager {body.decision}.",
-                    "manager_notes": body.notes.strip(),
-                    "ai_reviewed": outcome_dict.get(
-                        "ai_reviewed", existing.get("ai_reviewed", True)
-                    ),
-                    "ai_review_note": outcome_dict.get(
-                        "ai_review_note", existing.get("ai_review_note")
-                    ),
-                    "ai_steps": outcome_dict.get("ai_steps")
-                    or existing.get("ai_steps")
-                    or [],
-                    "receipt_info": outcome_dict.get("receipt_info")
-                    or existing.get("receipt_info"),
-                    "security_event": outcome_dict.get(
-                        "security_event", existing.get("security_event", False)
-                    ),
-                    "redacted_pii_categories": outcome_dict.get(
-                        "redacted_pii_categories",
-                        existing.get("redacted_pii_categories") or [],
-                    ),
-                    "risk_review": outcome_dict.get(
-                        "risk_review", existing.get("risk_review")
-                    ),
-                    "security_report": outcome_dict.get(
-                        "security_report", existing.get("security_report")
-                    ),
-                    "interrupt_id": None,
-                    "call_id": None,
-                    "alert_id": outcome_dict.get("alert_id") or existing.get("alert_id"),
-                }
-            )
+        _save_decision(session_id, session_user_id, structured_outcome)
 
         return {
             "status": "completed",

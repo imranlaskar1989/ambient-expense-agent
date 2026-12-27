@@ -829,6 +829,7 @@ def test_firestore_backend_wires_real_firestore_session_service_and_persists_wai
     from google.adk.integrations.firestore.firestore_session_service import (
         FirestoreSessionService,
     )
+    from google.api_core.exceptions import AlreadyExists
     from google.auth.credentials import AnonymousCredentials
     from google.cloud import firestore
 
@@ -1037,6 +1038,11 @@ def test_firestore_backend_wires_real_firestore_session_service_and_persists_wai
                 self._store[self._doc_id] = merged
             else:
                 self._store[self._doc_id] = dict(data)
+
+        def create(self, data: dict[str, Any]) -> None:
+            if self._doc_id in self._store:
+                raise AlreadyExists("Document already exists")
+            self.set(data)
 
         def get(self) -> Any:
             exists = self._doc_id in self._store
